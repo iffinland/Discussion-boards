@@ -18,24 +18,3 @@ export const createSearchHighlightPattern = (query: string) => {
     ? new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'gi')
     : null;
 };
-
-export const highlightHtmlText = (html: string, query: string) => {
-  const pattern = createSearchHighlightPattern(query);
-  if (!pattern) {
-    return html;
-  }
-
-  return html
-    .split(/(<[^>]+>)/g)
-    .map((segment) => {
-      if (!segment || segment.startsWith('<')) {
-        return segment;
-      }
-
-      return segment.replace(
-        pattern,
-        `<mark class="${SEARCH_HIGHLIGHT_CLASS}">$1</mark>`
-      );
-    })
-    .join('');
-};

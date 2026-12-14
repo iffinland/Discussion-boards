@@ -8,21 +8,13 @@ import {
 } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
+import PublicContentNotice from '../components/common/PublicContentNotice';
 import SubTopicList from '../components/forum/SubTopicList';
 import { useForumActions, useForumData } from '../hooks/useForumData';
 import {
   canAccessSubTopic,
   resolveAccessLabel,
 } from '../services/forum/forumAccess';
-import {
-  clearThreadQuarantine,
-  isThreadQuarantined,
-} from '../services/forum/threadLoadQuarantine';
-import { forumSearchIndexService } from '../services/qdn/forumSearchIndexService';
-import {
-  loadThreadIndexCached,
-  readThreadIndexCache,
-} from '../services/qdn/threadIndexCache';
 import {
   buildQortalShareLink,
   copyToClipboard,
@@ -36,8 +28,6 @@ type TopicPageProps = {
 };
 
 const TOPIC_DESCRIPTION_MAX_LENGTH = 250;
-const INITIAL_POST_COUNT_BATCH_SIZE = 8;
-const POST_COUNT_BATCH_SIZE = 6;
 const INITIAL_ADDRESS_BATCH_SIZE = 8;
 const ADDRESS_BATCH_SIZE = 6;
 
@@ -104,7 +94,10 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
     topics,
     subTopics,
     posts,
-    threadSearchIndexes,
+    postCounts,
+    threadStates,
+    isAuthReady,
+    loadingStage,
   } = useForumData();
   const { createSubTopic, updateSubTopicSettings, reorderPinnedSubTopics } =
     useForumActions();
@@ -144,10 +137,7 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
   const [dragOverPinnedSubTopicId, setDragOverPinnedSubTopicId] = useState<
     string | null
   >(null);
-  const [fetchedPostCountsBySubTopicId, setFetchedPostCountsBySubTopicId] =
-    useState<Record<string, number>>({});
   const requestedWalletAddressesRef = useRef<Set<string>>(new Set());
-  const requestedPostCountsRef = useRef<Set<string>>(new Set());
 
   const topic = useMemo(
     () => topics.find((item) => item.id === id),
@@ -199,17 +189,6 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
         const authorName =
           users.find((user) => user.id === subTopic.authorUserId)
             ?.displayName ?? '';
-        const indexedPostText =
-          threadSearchIndexes[subTopic.id]?.posts
-            .map((post) =>
-              [
-                post.content,
-                post.poll?.question ?? '',
-                post.poll?.description ?? '',
-                ...(post.poll?.options.map((option) => option.label) ?? []),
-              ].join(' ')
-            )
-            .join(' ') ?? '';
         const localPostText = posts
           .filter((post) => post.subTopicId === subTopic.id)
           .map((post) =>
@@ -222,7 +201,7 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
           )
           .join(' ');
         const haystack =
-          `${subTopic.title} ${subTopic.description} ${authorName} ${indexedPostText} ${localPostText}`.toLowerCase();
+          `${subTopic.title} ${subTopic.description} ${authorName} ${localPostText}`.toLowerCase();
         return haystack.includes(normalizedSearch);
       })
     );
@@ -235,7 +214,6 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
     authenticatedAddress,
     users,
     posts,
-    threadSearchIndexes,
   ]);
   const pinnedSubTopicIds = useMemo(
     () =>
@@ -265,40 +243,18 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
 
     return next;
   }, [topic, visibleSubTopics]);
-  const localPostCountsBySubTopicId = useMemo(() => {
-    const countsBySubTopicId: Record<string, number> = {};
-
-    posts.forEach((post) => {
-      countsBySubTopicId[post.subTopicId] =
-        (countsBySubTopicId[post.subTopicId] ?? 0) + 1;
-    });
-
-    Object.entries(threadSearchIndexes).forEach(([subTopicId, snapshot]) => {
-      const indexedCount = snapshot.posts.length;
-      const currentCount = countsBySubTopicId[subTopicId] ?? 0;
-      countsBySubTopicId[subTopicId] = Math.max(currentCount, indexedCount);
-    });
-
-    return countsBySubTopicId;
-  }, [posts, threadSearchIndexes]);
+  // Exact for threads that have been read, otherwise the number of documents.
   const postCountsBySubTopicId = useMemo(() => {
-    const merged: Record<string, number> = { ...fetchedPostCountsBySubTopicId };
-    Object.entries(localPostCountsBySubTopicId).forEach(
-      ([subTopicId, count]) => {
-        merged[subTopicId] = Math.max(merged[subTopicId] ?? 0, count);
+    const counts: Record<string, number> = { ...postCounts };
+    Object.entries(threadStates).forEach(([subTopicId, state]) => {
+      if (state.isLoaded && !state.isIncomplete) {
+        counts[subTopicId] = posts.filter(
+          (post) => post.subTopicId === subTopicId
+        ).length;
       }
-    );
-    return merged;
-  }, [fetchedPostCountsBySubTopicId, localPostCountsBySubTopicId]);
-  const quarantinedSubTopicIds = useMemo(
-    () =>
-      Object.fromEntries(
-        visibleSubTopics
-          .filter((subTopic) => isThreadQuarantined(subTopic.id))
-          .map((subTopic) => [subTopic.id, true] as const)
-      ),
-    [visibleSubTopics]
-  );
+    });
+    return counts;
+  }, [postCounts, posts, threadStates]);
 
   useEffect(() => {
     if (!topic) {
@@ -405,142 +361,6 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
   }, [topic, visibleWalletAddresses, walletNamesByAddress]);
 
   useEffect(() => {
-    let active = true;
-    const nextCachedCounts: Record<string, number> = {};
-    const missingSubTopicIds = visibleSubTopics
-      .map((subTopic) => subTopic.id)
-      .filter((subTopicId) => {
-        if (isThreadQuarantined(subTopicId)) {
-          nextCachedCounts[subTopicId] =
-            localPostCountsBySubTopicId[subTopicId] ?? 0;
-          return false;
-        }
-
-        if (postCountsBySubTopicId[subTopicId] !== undefined) {
-          return false;
-        }
-
-        const cachedThreadIndex = readThreadIndexCache(subTopicId);
-        if (cachedThreadIndex) {
-          nextCachedCounts[subTopicId] = Math.max(
-            cachedThreadIndex.posts.length,
-            localPostCountsBySubTopicId[subTopicId] ?? 0
-          );
-          return false;
-        }
-
-        return !requestedPostCountsRef.current.has(subTopicId);
-      });
-
-    if (Object.keys(nextCachedCounts).length > 0) {
-      setFetchedPostCountsBySubTopicId((current) => ({
-        ...current,
-        ...nextCachedCounts,
-      }));
-    }
-
-    if (missingSubTopicIds.length === 0) {
-      return () => {
-        active = false;
-      };
-    }
-
-    missingSubTopicIds.forEach((subTopicId) => {
-      requestedPostCountsRef.current.add(subTopicId);
-    });
-
-    const maybeWindow = window as Window & {
-      requestIdleCallback?: (
-        callback: IdleRequestCallback,
-        options?: IdleRequestOptions
-      ) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-
-    const resolveCountBatch = async (batch: string[]) => {
-      const resolvedEntries = await Promise.all(
-        batch.map(async (subTopicId) => {
-          try {
-            const threadIndex = await loadThreadIndexCached(
-              subTopicId,
-              forumSearchIndexService.loadThreadIndex
-            );
-            const indexCount = threadIndex?.posts.length ?? 0;
-            const localCount = localPostCountsBySubTopicId[subTopicId] ?? 0;
-            return [subTopicId, Math.max(indexCount, localCount)] as const;
-          } catch {
-            return [
-              subTopicId,
-              localPostCountsBySubTopicId[subTopicId] ?? 0,
-            ] as const;
-          }
-        })
-      );
-
-      if (!active) {
-        return;
-      }
-
-      setFetchedPostCountsBySubTopicId((current) => ({
-        ...current,
-        ...Object.fromEntries(resolvedEntries),
-      }));
-    };
-
-    const loadMissingPostCounts = async () => {
-      const endTiming = perfDebugTimeStart('topic-page-post-count-load', {
-        topicId: topic?.id ?? null,
-        subTopicCount: missingSubTopicIds.length,
-      });
-      await resolveCountBatch(
-        missingSubTopicIds.slice(0, INITIAL_POST_COUNT_BATCH_SIZE)
-      );
-
-      for (
-        let startIndex = INITIAL_POST_COUNT_BATCH_SIZE;
-        startIndex < missingSubTopicIds.length && active;
-        startIndex += POST_COUNT_BATCH_SIZE
-      ) {
-        await new Promise<void>((resolve) => {
-          if (typeof maybeWindow.requestIdleCallback === 'function') {
-            maybeWindow.requestIdleCallback(() => resolve(), { timeout: 1200 });
-            return;
-          }
-
-          window.setTimeout(resolve, 120);
-        });
-
-        if (!active) {
-          return;
-        }
-
-        await resolveCountBatch(
-          missingSubTopicIds.slice(
-            startIndex,
-            startIndex + POST_COUNT_BATCH_SIZE
-          )
-        );
-      }
-
-      endTiming({
-        topicId: topic?.id ?? null,
-        resolvedSubTopicCount: missingSubTopicIds.length,
-      });
-    };
-
-    void loadMissingPostCounts();
-
-    return () => {
-      active = false;
-    };
-  }, [
-    localPostCountsBySubTopicId,
-    postCountsBySubTopicId,
-    topic?.id,
-    visibleSubTopics,
-  ]);
-
-  useEffect(() => {
     if (!topicId) {
       return;
     }
@@ -625,7 +445,7 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
     });
     setManagementFeedback(
       result.ok
-        ? 'Pinned sub-topics order updated.'
+        ? (result.warning ?? 'Pinned sub-topics order updated.')
         : (result.error ?? 'Unable to reorder pinned sub-topics.')
     );
     handlePinnedDragEnd();
@@ -727,32 +547,6 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
     );
   };
 
-  const handleHideBrokenSubTopic = async (subTopic: SubTopic) => {
-    const result = await updateSubTopicSettings({
-      subTopicId: subTopic.id,
-      topicId: subTopic.topicId,
-      title: subTopic.title,
-      description: subTopic.description,
-      status: subTopic.status,
-      visibility: 'hidden',
-      isPinned: subTopic.isPinned,
-      isSolved: subTopic.isSolved,
-      access: subTopic.access,
-      allowedAddresses: subTopic.allowedAddresses,
-      moderationReason: 'Broken QDN thread resource',
-    });
-
-    if (result.ok) {
-      clearThreadQuarantine(subTopic.id);
-    }
-
-    setManagementFeedback(
-      result.ok
-        ? 'Broken sub-topic hidden from public lists.'
-        : (result.error ?? 'Unable to hide broken sub-topic.')
-    );
-  };
-
   const handleToggleSubTopicPin = async (subTopic: SubTopic) => {
     const result = await updateSubTopicSettings({
       subTopicId: subTopic.id,
@@ -830,6 +624,10 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
         : (result.error ?? 'Unable to update sub-topic.')
     );
   };
+
+  if (!topic && !isAuthReady) {
+    return <p className="text-ui-muted text-sm">{loadingStage}</p>;
+  }
 
   if (!topic) {
     return (
@@ -983,14 +781,12 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
             users={users}
             postCountsBySubTopicId={postCountsBySubTopicId}
             walletNamesByAddress={walletNamesByAddress}
-            quarantinedSubTopicIds={quarantinedSubTopicIds}
             onOpenThread={handleOpenThread}
             canManageSubTopics={canManageSubTopics}
             onManageSubTopic={handleOpenSubTopicManager}
             onToggleSubTopicPin={handleToggleSubTopicPin}
             onToggleSubTopicStatus={handleToggleSubTopicStatus}
             onToggleSubTopicVisibility={handleToggleSubTopicVisibility}
-            onHideBrokenSubTopic={handleHideBrokenSubTopic}
             canReorderPinnedSubTopics={
               canReorderPinnedSubTopics && pinnedSubTopicIds.length > 1
             }
@@ -1098,6 +894,10 @@ const TopicPage = ({ onSearchQueryChange }: TopicPageProps) => {
           <p className="text-ui-muted text-xs">
             Access: {resolveAccessLabel(managedSubTopicAccess)}
           </p>
+          {managedSubTopicAccess !== 'everyone' ||
+          managedSubTopicVisibility === 'hidden' ? (
+            <PublicContentNotice />
+          ) : null}
           {managedSubTopicAccess === 'custom' ? (
             <textarea
               value={managedSubTopicAllowedAddresses}

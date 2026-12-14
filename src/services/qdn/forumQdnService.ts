@@ -1,39 +1,56 @@
-import type { Post, PostAttachment, SubTopic, Topic } from '../../types';
-import { generateForumEntityId, toPartitionKey } from '../forum/forumId';
+import type { Post, SubTopic, Topic } from '../../types';
+import { generateForumEntityId } from '../forum/forumId';
 import {
-  ensureQdnResourceReady,
-  fetchWithQdnReadyFallback,
-  mapWithConcurrency,
-} from './qdnReadiness';
+  assertIdentifierLength,
+  ATTACHMENT_PREFIX,
+  FORUM_SERVICE,
+  IMAGE_PREFIX,
+  LEGACY_POST_PREFIX,
+  POST_PREFIX,
+  SUBTOPIC_PREFIX,
+  TOPIC_PREFIX,
+  toPostIdentifier,
+  toThreadPartition,
+} from '../forum/forumIdentifiers';
+import type {
+  PostPayload,
+  SubTopicPayload,
+  TopicPayload,
+} from '../forum/forumPayloads';
+import {
+  groupPostResources,
+  groupSubTopicResources,
+  groupTopicResources,
+  resolvePost,
+  resolveSubTopic,
+  resolveTopic,
+  summarizeActivity,
+  findCreator,
+  type Resolution,
+  type ThreadActivity,
+} from '../forum/forumResolver';
+import type { RolesByName } from '../forum/forumRoles';
+import { perfDebugTimeStart } from '../perf/perfDebug';
 import {
   requestQortal,
   type QortalResourceToPublish,
 } from '../qortal/qortalClient';
-import { getUserAccount } from '../qortal/walletService';
-import { perfDebugTimeStart } from '../perf/perfDebug';
+import { resolveNameWalletAddress } from '../qortal/walletService';
+import {
+  listForumResources,
+  readForumRecord,
+  type ForumResource,
+} from './forumRecords';
+import {
+  forumSearchIndexService,
+  type TopicDirectoryHint,
+} from './forumSearchIndexService';
+import { encodeBase64Json } from './publishEncoding';
+import { ensureQdnResourceReady, mapWithConcurrency } from './qdnReadiness';
 
-const FORUM_SERVICE = import.meta.env.VITE_QORTAL_QDN_SERVICE ?? 'DOCUMENT';
 const FORUM_IMAGE_SERVICE =
   import.meta.env.VITE_QORTAL_QDN_IMAGE_SERVICE ?? 'IMAGE';
-const FORUM_NAMESPACE =
-  import.meta.env.VITE_QORTAL_QDN_IDENTIFIER?.trim() || 'qdbm';
-const FORUM_IDENTIFIER_PREFIX = `${FORUM_NAMESPACE}-`;
-const TOPIC_PREFIX = `${FORUM_IDENTIFIER_PREFIX}topic-`;
-const SUBTOPIC_PREFIX = `${FORUM_IDENTIFIER_PREFIX}sub-`;
-const POST_PREFIX = `${FORUM_IDENTIFIER_PREFIX}post-`;
-const IMAGE_PREFIX = `${FORUM_IDENTIFIER_PREFIX}img-`;
-const ATTACHMENT_PREFIX = `${FORUM_IDENTIFIER_PREFIX}att-`;
-const VERIFY_RETRIES = 5;
-const VERIFY_DELAY_MS = 1500;
-const IMAGE_PUBLISH_TIMEOUT_MS = 5 * 60 * 1000;
-const MAX_SAFE_QDN_IDENTIFIER_LENGTH = 64;
-const FORUM_STRUCTURE_CACHE_TTL_MS = 30 * 1000;
 const imageUrlCache = new Map<string, string>();
-
-interface SearchQdnResourceResult {
-  name: string;
-  identifier: string;
-}
 
 export type ForumPostImageReference = {
   service: string;
@@ -51,792 +68,278 @@ export type ForumPostAttachmentReference = {
   size: number;
 };
 
-type EntityStatus = 'active' | 'deleted';
-
-type TopicPayload = {
-  version: 1;
-  type: 'topic';
-  status: EntityStatus;
-  updatedAt: number;
-  topic: Topic;
+/** A document that is ready to be published, with its readable content. */
+export type ForumPublication = {
+  resource: QortalResourceToPublish;
+  payload: TopicPayload | SubTopicPayload | PostPayload;
 };
 
-type SubTopicPayload = {
-  version: 1;
-  type: 'subtopic';
-  status: EntityStatus;
-  updatedAt: number;
-  subTopic: SubTopic;
-};
-
-type PostPayload = {
-  version: 1;
-  type: 'post';
-  status: EntityStatus;
-  updatedAt: number;
-  post: Post;
-};
-
-type ForumStructureSnapshot = {
+export type ForumStructure = {
   topics: Topic[];
   subTopics: SubTopic[];
+  postCounts: Record<string, number>;
+  /** Number of published topics and sub-topics without readable data. */
+  pendingCount: number;
+  isIncomplete: boolean;
+  /** Items whose newest version may not have been read yet. */
+  incompleteIds: string[];
 };
 
-let forumStructureCache: {
-  value: ForumStructureSnapshot | null;
-  updatedAt: number;
-  inflight: Promise<ForumStructureSnapshot> | null;
-} = {
-  value: null,
-  updatedAt: 0,
-  inflight: null,
+export type ForumThread = {
+  posts: Post[];
+  pendingCount: number;
+  isIncomplete: boolean;
 };
 
-const encodeBase64Json = (value: unknown): string => {
-  const json = JSON.stringify(value);
-  const bytes = new TextEncoder().encode(json);
-  let binary = '';
-
-  bytes.forEach((byte) => {
-    binary += String.fromCharCode(byte);
-  });
-
-  return btoa(binary);
-};
-
-const decodeBase64Json = (value: string): unknown => {
-  const binary = atob(value);
-  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-  const decoded = new TextDecoder().decode(bytes);
-  return JSON.parse(decoded) as unknown;
-};
-
-const parseJsonLike = (raw: unknown): unknown => {
-  if (typeof raw !== 'string') {
-    return raw;
-  }
-
-  const trimmed = raw.trim();
-
+const addressOf = async (name: string) => {
   try {
-    return JSON.parse(trimmed) as unknown;
+    return await resolveNameWalletAddress(name);
   } catch {
-    return decodeBase64Json(trimmed);
+    return null;
   }
 };
 
-const sleep = async (durationMs: number) => {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, durationMs);
-  });
-};
-
-const assertIdentifierLength = (identifier: string) => {
-  if (identifier.length > MAX_SAFE_QDN_IDENTIFIER_LENGTH) {
-    throw new Error(
-      `Generated QDN identifier is too long (${identifier.length}). Maximum supported length is ${MAX_SAFE_QDN_IDENTIFIER_LENGTH}.`
-    );
-  }
-};
-
-const toTopicIdentifier = (topicId: string) => `${TOPIC_PREFIX}${topicId}`;
-const toSubTopicIdentifier = (subTopicId: string) =>
-  `${SUBTOPIC_PREFIX}${subTopicId}`;
-const toThreadPostPartition = (subTopicId: string) =>
-  toPartitionKey(subTopicId, 8);
-const toThreadPostPrefix = (subTopicId: string) =>
-  `${POST_PREFIX}${toThreadPostPartition(subTopicId)}-`;
-const toLegacyPostSearchPrefix = () => POST_PREFIX;
-const toPostIdentifier = (post: Post) =>
-  `${toThreadPostPrefix(post.subTopicId)}${post.id}`;
-const toLegacyPostIdentifier = (post: Post) => `${POST_PREFIX}${post.id}`;
-const toImageIdentifier = (imageId: string) => `${IMAGE_PREFIX}${imageId}`;
-const toAttachmentIdentifier = (attachmentId: string) =>
-  `${ATTACHMENT_PREFIX}${attachmentId}`;
-
-const sanitizePostAttachments = (value: unknown): PostAttachment[] => {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  return value
-    .filter((item) => isObject(item))
-    .map((item) => ({
-      id: typeof item.id === 'string' ? item.id : '',
-      service: typeof item.service === 'string' ? item.service : 'FILE',
-      name: typeof item.name === 'string' ? item.name : '',
-      identifier: typeof item.identifier === 'string' ? item.identifier : '',
-      filename: typeof item.filename === 'string' ? item.filename : '',
-      mimeType:
-        typeof item.mimeType === 'string'
-          ? item.mimeType
-          : 'application/octet-stream',
-      size:
-        typeof item.size === 'number' && Number.isFinite(item.size)
-          ? item.size
-          : 0,
-    }))
-    .filter((attachment) =>
-      Boolean(
-        attachment.id &&
-          attachment.name &&
-          attachment.identifier &&
-          attachment.filename
-      )
-    );
-};
-
-const resolveOwnerName = async (providedName?: string): Promise<string> => {
-  if (providedName?.trim()) {
-    return providedName.trim();
-  }
-
-  const account = await getUserAccount();
-
-  if (account.name?.trim()) {
-    return account.name.trim();
-  }
-
-  throw new Error('Authenticated account has no Qortal name.');
-};
-
-const verifyPublication = async (
+const toPublication = (
   ownerName: string,
   identifier: string,
-  expectedType:
-    | TopicPayload['type']
-    | SubTopicPayload['type']
-    | PostPayload['type']
-) => {
-  for (let attempt = 1; attempt <= VERIFY_RETRIES; attempt += 1) {
-    try {
-      const raw = await requestQortal<unknown>({
-        action: 'FETCH_QDN_RESOURCE',
-        service: FORUM_SERVICE,
-        name: ownerName,
-        identifier,
-      });
-
-      const parsed = parseJsonLike(raw) as { type?: string } | null;
-      if (parsed && parsed.type === expectedType) {
-        return;
-      }
-    } catch {
-      // Keep retrying.
-    }
-
-    if (attempt < VERIFY_RETRIES) {
-      await sleep(VERIFY_DELAY_MS);
-    }
-  }
-
-  throw new Error(
-    'Publish was submitted but resource could not be verified yet.'
-  );
-};
-
-const searchByPrefix = async (
-  prefix: string
-): Promise<SearchQdnResourceResult[]> => {
-  const search = await requestQortal<SearchQdnResourceResult[]>({
-    action: 'SEARCH_QDN_RESOURCES',
-    service: FORUM_SERVICE,
-    identifier: prefix,
-    prefix: true,
-    mode: 'ALL',
-    reverse: true,
-    limit: 1000,
-    offset: 0,
-  });
-
-  return Array.isArray(search) ? search : [];
-};
-
-const fetchResource = async (
-  name: string,
-  identifier: string
-): Promise<unknown> => {
-  const fetcher = () =>
-    requestQortal<unknown>({
-      action: 'FETCH_QDN_RESOURCE',
+  payload: ForumPublication['payload'],
+  metadata: { title: string; description: string; tags: string[] }
+): ForumPublication => {
+  assertIdentifierLength(identifier);
+  return {
+    payload,
+    resource: {
       service: FORUM_SERVICE,
-      name,
+      name: ownerName,
       identifier,
-    });
-
-  const raw = await fetchWithQdnReadyFallback(
-    FORUM_SERVICE,
-    name,
-    identifier,
-    fetcher
-  );
-  return parseJsonLike(raw);
-};
-
-const mapLatestPayloads = <TPayload extends { updatedAt: number }, TKey>(
-  payloads: Array<TPayload | null>,
-  keyOf: (payload: TPayload) => TKey
-) => {
-  const nextMap = new Map<TKey, TPayload>();
-
-  payloads.filter(Boolean).forEach((payload) => {
-    if (!payload) return;
-    const key = keyOf(payload);
-    const current = nextMap.get(key);
-    if (!current || payload.updatedAt > current.updatedAt) {
-      nextMap.set(key, payload);
-    }
-  });
-
-  return nextMap;
-};
-
-const fetchTopicPayloads = async () => {
-  const topicResults = await searchByPrefix(TOPIC_PREFIX);
-  let failedCount = 0;
-  const payloads = await mapWithConcurrency(topicResults, async (item) => {
-    try {
-      const raw = await fetchResource(item.name, item.identifier);
-      return parseTopicPayload(raw);
-    } catch {
-      failedCount += 1;
-      return null;
-    }
-  });
-  return {
-    payloads,
-    resourceCount: topicResults.length,
-    failedCount,
-  };
-};
-
-const fetchSubTopicPayloads = async () => {
-  const subTopicResults = await searchByPrefix(SUBTOPIC_PREFIX);
-  let failedCount = 0;
-  const payloads = await mapWithConcurrency(subTopicResults, async (item) => {
-    try {
-      const raw = await fetchResource(item.name, item.identifier);
-      return parseSubTopicPayload(raw);
-    } catch {
-      failedCount += 1;
-      return null;
-    }
-  });
-  return {
-    payloads,
-    resourceCount: subTopicResults.length,
-    failedCount,
-  };
-};
-
-const fetchPostPayloadsByPrefix = async (prefix: string) => {
-  const postResults = await searchByPrefix(prefix);
-  return mapWithConcurrency(postResults, async (item) => {
-    try {
-      const raw = await fetchResource(item.name, item.identifier);
-      return parsePostPayload(raw);
-    } catch {
-      return null;
-    }
-  });
-};
-
-const isObject = (value: unknown): value is Record<string, unknown> => {
-  return typeof value === 'object' && value !== null;
-};
-
-const sanitizeAddressList = (value: unknown) => {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  const seen = new Set<string>();
-  const next: string[] = [];
-
-  value.forEach((entry) => {
-    if (typeof entry !== 'string') {
-      return;
-    }
-
-    const normalized = entry.trim();
-    if (!normalized || seen.has(normalized)) {
-      return;
-    }
-
-    seen.add(normalized);
-    next.push(normalized);
-  });
-
-  return next;
-};
-
-const sanitizePostPoll = (value: unknown): Post['poll'] => {
-  if (!isObject(value)) {
-    return null;
-  }
-
-  const options = Array.isArray(value.options)
-    ? value.options
-        .filter((item) => isObject(item))
-        .map((item) => ({
-          id: typeof item.id === 'string' ? item.id : '',
-          label: typeof item.label === 'string' ? item.label.trim() : '',
-        }))
-        .filter((option) => option.id && option.label)
-        .slice(0, 6)
-    : [];
-
-  if (
-    typeof value.id !== 'string' ||
-    typeof value.question !== 'string' ||
-    !value.question.trim() ||
-    options.length < 2
-  ) {
-    return null;
-  }
-
-  const validOptionIds = new Set(options.map((option) => option.id));
-  const votes = Array.isArray(value.votes)
-    ? value.votes
-        .filter((item) => isObject(item))
-        .map((item) => ({
-          voterId: typeof item.voterId === 'string' ? item.voterId : '',
-          optionIds: sanitizeAddressList(item.optionIds).filter((optionId) =>
-            validOptionIds.has(optionId)
-          ),
-          votedAt: typeof item.votedAt === 'string' ? item.votedAt : '',
-        }))
-        .filter(
-          (vote) => vote.voterId && vote.optionIds.length > 0 && vote.votedAt
-        )
-    : [];
-
-  return {
-    id: value.id,
-    question: value.question.trim(),
-    description:
-      typeof value.description === 'string' ? value.description.trim() : '',
-    mode: value.mode === 'multiple' ? 'multiple' : 'single',
-    options,
-    votes,
-    closesAt:
-      typeof value.closesAt === 'string' && value.closesAt.trim()
-        ? value.closesAt
-        : null,
-    closedAt:
-      typeof value.closedAt === 'string' && value.closedAt.trim()
-        ? value.closedAt
-        : null,
-    closedByUserId:
-      typeof value.closedByUserId === 'string' && value.closedByUserId.trim()
-        ? value.closedByUserId
-        : null,
-  };
-};
-
-const sanitizeTopic = (value: unknown): Topic | null => {
-  if (!isObject(value)) {
-    return null;
-  }
-
-  if (
-    typeof value.id !== 'string' ||
-    typeof value.title !== 'string' ||
-    typeof value.description !== 'string' ||
-    typeof value.createdByUserId !== 'string' ||
-    typeof value.createdAt !== 'string'
-  ) {
-    return null;
-  }
-
-  return {
-    id: value.id,
-    title: value.title,
-    description: value.description,
-    createdByUserId: value.createdByUserId,
-    createdAt: value.createdAt,
-    sortOrder:
-      typeof value.sortOrder === 'number' && Number.isFinite(value.sortOrder)
-        ? value.sortOrder
-        : new Date(value.createdAt).getTime(),
-    status: value.status === 'locked' ? 'locked' : 'open',
-    visibility: value.visibility === 'hidden' ? 'hidden' : 'visible',
-    subTopicAccess:
-      value.subTopicAccess === 'moderators' ||
-      value.subTopicAccess === 'admins' ||
-      value.subTopicAccess === 'custom'
-        ? value.subTopicAccess
-        : 'everyone',
-    allowedAddresses: sanitizeAddressList(value.allowedAddresses),
-  };
-};
-
-const sanitizeSubTopic = (value: unknown): SubTopic | null => {
-  if (!isObject(value)) {
-    return null;
-  }
-
-  if (
-    typeof value.id !== 'string' ||
-    typeof value.topicId !== 'string' ||
-    typeof value.title !== 'string' ||
-    typeof value.description !== 'string' ||
-    typeof value.authorUserId !== 'string' ||
-    typeof value.createdAt !== 'string' ||
-    typeof value.lastPostAt !== 'string'
-  ) {
-    return null;
-  }
-
-  return {
-    id: value.id,
-    topicId: value.topicId,
-    title: value.title,
-    description: value.description,
-    authorUserId: value.authorUserId,
-    createdAt: value.createdAt,
-    lastPostAt: value.lastPostAt,
-    lastPostAuthorUserId:
-      typeof value.lastPostAuthorUserId === 'string' &&
-      value.lastPostAuthorUserId.trim()
-        ? value.lastPostAuthorUserId
-        : value.authorUserId,
-    isPinned: value.isPinned === true,
-    pinnedAt:
-      typeof value.pinnedAt === 'string' && value.pinnedAt.trim()
-        ? value.pinnedAt
-        : null,
-    isSolved: value.isSolved === true,
-    solvedAt:
-      typeof value.solvedAt === 'string' && value.solvedAt.trim()
-        ? value.solvedAt
-        : null,
-    solvedByUserId:
-      typeof value.solvedByUserId === 'string' && value.solvedByUserId.trim()
-        ? value.solvedByUserId
-        : null,
-    isPoll: value.isPoll === true,
-    access:
-      value.access === 'moderators' ||
-      value.access === 'admins' ||
-      value.access === 'custom'
-        ? value.access
-        : 'everyone',
-    allowedAddresses: sanitizeAddressList(value.allowedAddresses),
-    status: value.status === 'locked' ? 'locked' : 'open',
-    visibility: value.visibility === 'hidden' ? 'hidden' : 'visible',
-    lastModerationAction:
-      typeof value.lastModerationAction === 'string' &&
-      value.lastModerationAction.trim()
-        ? value.lastModerationAction
-        : null,
-    lastModerationReason:
-      typeof value.lastModerationReason === 'string' &&
-      value.lastModerationReason.trim()
-        ? value.lastModerationReason
-        : null,
-    lastModeratedByUserId:
-      typeof value.lastModeratedByUserId === 'string' &&
-      value.lastModeratedByUserId.trim()
-        ? value.lastModeratedByUserId
-        : null,
-    lastModeratedAt:
-      typeof value.lastModeratedAt === 'string' && value.lastModeratedAt.trim()
-        ? value.lastModeratedAt
-        : null,
-  };
-};
-
-const isPost = (value: unknown): value is Post => {
-  if (!isObject(value)) {
-    return false;
-  }
-
-  return (
-    typeof value.id === 'string' &&
-    typeof value.subTopicId === 'string' &&
-    typeof value.authorUserId === 'string' &&
-    (typeof value.parentPostId === 'string' || value.parentPostId === null) &&
-    typeof value.content === 'string' &&
-    (Array.isArray(value.attachments) || value.attachments === undefined) &&
-    typeof value.createdAt === 'string' &&
-    (typeof value.updatedAt === 'string' ||
-      value.updatedAt === null ||
-      value.updatedAt === undefined) &&
-    (typeof value.editedAt === 'string' ||
-      value.editedAt === null ||
-      value.editedAt === undefined) &&
-    (typeof value.isPinned === 'boolean' || value.isPinned === undefined) &&
-    (typeof value.pinnedAt === 'string' ||
-      value.pinnedAt === null ||
-      value.pinnedAt === undefined) &&
-    (typeof value.pinnedByUserId === 'string' ||
-      value.pinnedByUserId === null ||
-      value.pinnedByUserId === undefined) &&
-    (typeof value.likes === 'number' || value.likes === undefined) &&
-    (typeof value.tips === 'number' || value.tips === undefined) &&
-    (Array.isArray(value.likedByAddresses) ||
-      value.likedByAddresses === undefined)
-  );
-};
-
-const parseTopicPayload = (raw: unknown): TopicPayload | null => {
-  if (!isObject(raw) || raw.type !== 'topic') {
-    return null;
-  }
-
-  const topic = sanitizeTopic(raw.topic);
-  if (!topic) {
-    return null;
-  }
-
-  const status = raw.status === 'deleted' ? 'deleted' : 'active';
-  return {
-    version: 1,
-    type: 'topic',
-    status,
-    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-    topic,
-  };
-};
-
-const parseSubTopicPayload = (raw: unknown): SubTopicPayload | null => {
-  if (!isObject(raw) || raw.type !== 'subtopic') {
-    return null;
-  }
-
-  const subTopic = sanitizeSubTopic(raw.subTopic);
-  if (!subTopic) {
-    return null;
-  }
-
-  const status = raw.status === 'deleted' ? 'deleted' : 'active';
-  return {
-    version: 1,
-    type: 'subtopic',
-    status,
-    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-    subTopic,
-  };
-};
-
-const parsePostPayload = (raw: unknown): PostPayload | null => {
-  if (!isObject(raw) || raw.type !== 'post' || !isPost(raw.post)) {
-    return null;
-  }
-
-  const status = raw.status === 'deleted' ? 'deleted' : 'active';
-  return {
-    version: 1,
-    type: 'post',
-    status,
-    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-    post: {
-      ...raw.post,
-      attachments: sanitizePostAttachments(raw.post.attachments),
-      poll: sanitizePostPoll(raw.post.poll),
-      updatedAt:
-        typeof raw.post.updatedAt === 'string'
-          ? raw.post.updatedAt
-          : (raw.post.editedAt ?? raw.post.createdAt),
-      isPinned: raw.post.isPinned === true,
-      pinnedAt:
-        typeof raw.post.pinnedAt === 'string' ? raw.post.pinnedAt : null,
-      pinnedByUserId:
-        typeof raw.post.pinnedByUserId === 'string'
-          ? raw.post.pinnedByUserId
-          : null,
-      likes:
-        typeof raw.post.likes === 'number' && Number.isFinite(raw.post.likes)
-          ? raw.post.likes
-          : 0,
-      tips:
-        typeof raw.post.tips === 'number' && Number.isFinite(raw.post.tips)
-          ? raw.post.tips
-          : 0,
-      likedByAddresses: sanitizeAddressList(raw.post.likedByAddresses),
+      ...metadata,
+      data64: encodeBase64Json(payload),
     },
   };
 };
 
-const publishPayload = async (
-  ownerName: string,
-  identifier: string,
-  payload: TopicPayload | SubTopicPayload | PostPayload,
-  title: string,
-  description: string,
-  tags: string[]
-) => {
-  assertIdentifierLength(identifier);
-
-  await requestQortal<unknown>({
-    action: 'PUBLISH_QDN_RESOURCE',
-    service: FORUM_SERVICE,
-    name: ownerName,
-    identifier,
-    title,
-    description,
-    tags,
-    data64: encodeBase64Json(payload),
-  });
+const withActivity = (
+  subTopic: SubTopic,
+  activity: ThreadActivity | undefined
+): SubTopic => {
+  // Early posts are not listed by thread, so the stored time is kept as well.
+  const storedMs = Date.parse(subTopic.lastPostAt) || 0;
+  const createdMs = Date.parse(subTopic.createdAt) || 0;
+  if (activity && activity.lastPostAt >= storedMs) {
+    return {
+      ...subTopic,
+      lastPostAt: new Date(activity.lastPostAt).toISOString(),
+      lastPostAuthorUserId: activity.lastPostAuthorUserId,
+    };
+  }
+  return storedMs >= createdMs
+    ? subTopic
+    : { ...subTopic, lastPostAt: subTopic.createdAt };
 };
 
-const toPublishResource = (
-  ownerName: string,
-  identifier: string,
-  payload: TopicPayload | SubTopicPayload | PostPayload,
-  title: string,
-  description: string,
-  tags: string[]
-): QortalResourceToPublish => {
-  assertIdentifierLength(identifier);
+type StructureEntry<T> = {
+  id: string;
+  resources: ForumResource[];
+  result: Resolution<T>;
+};
+
+/** The preview supplies texts; author and time still come from the node. */
+const withCreator = <T extends { createdAt: string }>(
+  item: T | undefined,
+  field: keyof T,
+  { id, resources }: StructureEntry<T>
+): T | null => {
+  const creator = findCreator(id, resources);
+  return item && creator
+    ? {
+        ...item,
+        [field]: creator.name,
+        createdAt: new Date(creator.createdAt).toISOString(),
+      }
+    : null;
+};
+
+const buildStructure = (
+  topicEntries: StructureEntry<Topic>[],
+  subTopicEntries: StructureEntry<SubTopic>[],
+  hint: TopicDirectoryHint | null,
+  activity: Map<string, ThreadActivity>
+): ForumStructure => {
+  const topics: Topic[] = [];
+  const subTopics: SubTopic[] = [];
+  let pendingCount = 0;
+
+  topicEntries.forEach((entry) => {
+    const { id, result } = entry;
+    const hinted = result.isIncomplete
+      ? withCreator(hint?.topics.get(id), 'createdByUserId', entry)
+      : null;
+    const item = hinted ?? result.item;
+    if (item) {
+      topics.push(item);
+    } else if (result.isPending) {
+      pendingCount += 1;
+    }
+  });
+  const topicIds = new Set(topics.map((topic) => topic.id));
+  subTopicEntries.forEach((entry) => {
+    const { id, result } = entry;
+    const hinted = result.isIncomplete
+      ? withCreator(hint?.subTopics.get(id), 'authorUserId', entry)
+      : null;
+    const item = hinted ?? result.item;
+    if (item && topicIds.has(item.topicId)) {
+      subTopics.push(withActivity(item, activity.get(toThreadPartition(id))));
+    } else if (!item && result.isPending) {
+      pendingCount += 1;
+    }
+  });
+
+  const incompleteIds = [...topicEntries, ...subTopicEntries]
+    .filter((entry) => entry.result.isIncomplete)
+    .map((entry) => entry.id);
 
   return {
-    service: FORUM_SERVICE,
-    name: ownerName,
-    identifier,
-    title,
-    description,
-    tags,
-    data64: encodeBase64Json(payload),
+    topics: topics.sort((a, b) => a.sortOrder - b.sortOrder),
+    subTopics,
+    postCounts: Object.fromEntries(
+      subTopics.map((subTopic) => [
+        subTopic.id,
+        activity.get(toThreadPartition(subTopic.id))?.postCount ?? 0,
+      ])
+    ),
+    pendingCount,
+    isIncomplete: incompleteIds.length > 0,
+    incompleteIds,
   };
 };
 
+const NOT_READ_YET: Resolution<never> = {
+  item: null,
+  isPending: true,
+  isIncomplete: true,
+};
+
 export const forumQdnService = {
-  async loadForumStructure() {
+  /**
+   * Loads topics and sub-topics from the published documents. `onPreview` gets
+   * a first version from the admins' topic index while the documents are read.
+   */
+  async loadForumStructure(
+    roles: RolesByName,
+    onPreview?: (structure: ForumStructure) => void
+  ): Promise<ForumStructure> {
     const endTiming = perfDebugTimeStart('forum-structure-load');
-    const [topicResult, subTopicResult] = await Promise.all([
-      fetchTopicPayloads(),
-      fetchSubTopicPayloads(),
-    ]);
-    const topicPayloads = topicResult.payloads;
-    const subTopicPayloads = subTopicResult.payloads;
-    const discoveredResourceCount =
-      topicResult.resourceCount + subTopicResult.resourceCount;
-    const failedResourceCount =
-      topicResult.failedCount + subTopicResult.failedCount;
+    const hintPromise = forumSearchIndexService
+      .loadTopicDirectoryHint(roles)
+      .catch(() => null);
+    const [topicResources, subTopicResources, postResources] =
+      await Promise.all([
+        listForumResources(TOPIC_PREFIX),
+        listForumResources(SUBTOPIC_PREFIX),
+        listForumResources(POST_PREFIX),
+      ]);
+    const topicGroups = [...groupTopicResources(topicResources)];
+    const subTopicGroups = [...groupSubTopicResources(subTopicResources)];
+    const activity = summarizeActivity(postResources);
 
-    if (
-      discoveredResourceCount > 0 &&
-      failedResourceCount === discoveredResourceCount
-    ) {
-      throw new Error(
-        'Forum QDN resources were found but are not readable yet. This node may still be syncing or building QDN data.'
-      );
-    }
-
-    const topicMap = mapLatestPayloads(
-      topicPayloads,
-      (payload) => payload.topic.id
-    );
-    const subTopicMap = mapLatestPayloads(
-      subTopicPayloads,
-      (payload) => payload.subTopic.id
-    );
-
-    const topics = [...topicMap.values()]
-      .filter((payload) => payload.status !== 'deleted')
-      .map((payload) => payload.topic)
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-
-    const subTopics = [...subTopicMap.values()]
-      .filter((payload) => payload.status !== 'deleted')
-      .map((payload) => payload.subTopic)
-      .filter((subTopic) =>
-        topics.some((topic) => topic.id === subTopic.topicId)
-      );
-
-    const result = { topics, subTopics };
-    endTiming({
-      topicCount: topics.length,
-      subTopicCount: subTopics.length,
-    });
-    return result;
-  },
-
-  async loadForumStructureCached(options?: {
-    force?: boolean;
-    maxAgeMs?: number;
-  }) {
-    const force = options?.force === true;
-    const maxAgeMs = options?.maxAgeMs ?? FORUM_STRUCTURE_CACHE_TTL_MS;
-    const now = Date.now();
-
-    if (
-      !force &&
-      forumStructureCache.value &&
-      now - forumStructureCache.updatedAt <= maxAgeMs &&
-      (forumStructureCache.value.topics.length > 0 ||
-        forumStructureCache.value.subTopics.length > 0)
-    ) {
-      return forumStructureCache.value;
-    }
-
-    if (!force && forumStructureCache.inflight) {
-      return forumStructureCache.inflight;
-    }
-
-    const loadPromise = this.loadForumStructure()
-      .then((result) => {
-        forumStructureCache = {
-          value: result,
-          updatedAt: Date.now(),
-          inflight: null,
-        };
-        return result;
-      })
-      .catch((error) => {
-        forumStructureCache = {
-          ...forumStructureCache,
-          inflight: null,
-        };
-        throw error;
+    let isFinished = false;
+    if (onPreview) {
+      void hintPromise.then((hint) => {
+        if (hint && !isFinished) {
+          onPreview(
+            buildStructure(
+              topicGroups.map(([id, resources]) => ({
+                id,
+                resources,
+                result: NOT_READ_YET,
+              })),
+              subTopicGroups.map(([id, resources]) => ({
+                id,
+                resources,
+                result: NOT_READ_YET,
+              })),
+              hint,
+              activity
+            )
+          );
+        }
       });
+    }
 
-    forumStructureCache = {
-      ...forumStructureCache,
-      inflight: loadPromise,
-    };
-
-    return loadPromise;
+    try {
+      const [topics, subTopics] = await Promise.all([
+        mapWithConcurrency(topicGroups, async ([id, resources]) => ({
+          id,
+          resources,
+          result: await resolveTopic(id, resources, roles, readForumRecord),
+        })),
+        mapWithConcurrency(subTopicGroups, async ([id, resources]) => ({
+          id,
+          resources,
+          result: await resolveSubTopic(id, resources, roles, readForumRecord),
+        })),
+      ]);
+      const needsHint = [...topics, ...subTopics].some(
+        (entry) => entry.result.isIncomplete
+      );
+      const structure = buildStructure(
+        topics,
+        subTopics,
+        needsHint ? await hintPromise : null,
+        activity
+      );
+      endTiming({
+        topicCount: structure.topics.length,
+        subTopicCount: structure.subTopics.length,
+        pendingCount: structure.pendingCount,
+      });
+      return structure;
+    } finally {
+      isFinished = true;
+    }
   },
 
-  invalidateForumStructureCache() {
-    forumStructureCache = {
-      value: null,
-      updatedAt: 0,
-      inflight: null,
-    };
-  },
-
-  async loadPostsBySubTopic(subTopicId: string) {
-    const threadScopedPayloads = await fetchPostPayloadsByPrefix(
-      toThreadPostPrefix(subTopicId)
+  async loadThread(
+    subTopicId: string,
+    roles: RolesByName
+  ): Promise<ForumThread> {
+    const lists = await Promise.all([
+      listForumResources(`${POST_PREFIX}${toThreadPartition(subTopicId)}-`),
+      listForumResources(LEGACY_POST_PREFIX),
+    ]);
+    const groups = [...groupPostResources(lists.flat(), subTopicId)];
+    const entries = await mapWithConcurrency(
+      groups,
+      async ([postId, resources]) => ({
+        isLegacyOnly: !resources.some((resource) =>
+          resource.identifier.startsWith(toPostIdentifier(subTopicId, ''))
+        ),
+        ...(await resolvePost(
+          postId,
+          resources,
+          roles,
+          readForumRecord,
+          addressOf
+        )),
+      })
     );
-    const postPayloads =
-      threadScopedPayloads.length > 0
-        ? threadScopedPayloads
-        : await fetchPostPayloadsByPrefix(toLegacyPostSearchPrefix());
-
-    const postMap = mapLatestPayloads(
-      postPayloads,
-      (payload) => payload.post.id
+    // The thread of an unread early post is unknown, so it is not counted here.
+    const relevant = entries.filter((entry) =>
+      entry.item ? entry.item.subTopicId === subTopicId : !entry.isLegacyOnly
     );
-    const posts = [...postMap.values()]
-      .filter((payload) => payload.status !== 'deleted')
-      .map((payload) => payload.post)
-      .filter((post) => post.subTopicId === subTopicId);
 
-    return posts;
+    return {
+      posts: relevant.flatMap((entry) => (entry.item ? [entry.item] : [])),
+      pendingCount: relevant.filter((entry) => entry.isPending).length,
+      isIncomplete: entries.some((entry) => entry.isIncomplete),
+    };
   },
 
-  async publishTopic(topic: Topic, ownerName?: string) {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const { identifier } = this.buildTopicPublishResource(topic, resolvedOwner);
-
-    await publishPayload(
-      resolvedOwner,
-      identifier,
+  buildTopicPublication(topic: Topic, ownerName: string): ForumPublication {
+    return toPublication(
+      ownerName,
+      `${TOPIC_PREFIX}${topic.id}`,
       {
         version: 1,
         type: 'topic',
@@ -844,47 +347,21 @@ export const forumQdnService = {
         updatedAt: Date.now(),
         topic,
       },
-      topic.title,
-      topic.description,
-      ['forum', 'topic', 'qforum']
+      {
+        title: topic.title,
+        description: topic.description,
+        tags: ['forum', 'topic', 'qforum'],
+      }
     );
-
-    await verifyPublication(resolvedOwner, identifier, 'topic');
   },
 
-  buildTopicPublishResource(topic: Topic, ownerName: string) {
-    const identifier = toTopicIdentifier(topic.id);
-    const payload: TopicPayload = {
-      version: 1,
-      type: 'topic',
-      status: 'active',
-      updatedAt: Date.now(),
-      topic,
-    };
-
-    return {
-      identifier,
-      resource: toPublishResource(
-        ownerName,
-        identifier,
-        payload,
-        topic.title,
-        topic.description,
-        ['forum', 'topic', 'qforum']
-      ),
-    };
-  },
-
-  async publishSubTopic(subTopic: SubTopic, ownerName?: string) {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const { identifier } = this.buildSubTopicPublishResource(
-      subTopic,
-      resolvedOwner
-    );
-
-    await publishPayload(
-      resolvedOwner,
-      identifier,
+  buildSubTopicPublication(
+    subTopic: SubTopic,
+    ownerName: string
+  ): ForumPublication {
+    return toPublication(
+      ownerName,
+      `${SUBTOPIC_PREFIX}${subTopic.id}`,
       {
         version: 1,
         type: 'subtopic',
@@ -892,145 +369,54 @@ export const forumQdnService = {
         updatedAt: Date.now(),
         subTopic,
       },
-      subTopic.title,
-      subTopic.description,
-      ['forum', 'subtopic', 'qforum']
-    );
-
-    await verifyPublication(resolvedOwner, identifier, 'subtopic');
-  },
-
-  buildSubTopicPublishResource(subTopic: SubTopic, ownerName: string) {
-    const identifier = toSubTopicIdentifier(subTopic.id);
-    const payload: SubTopicPayload = {
-      version: 1,
-      type: 'subtopic',
-      status: 'active',
-      updatedAt: Date.now(),
-      subTopic,
-    };
-
-    return {
-      identifier,
-      resource: toPublishResource(
-        ownerName,
-        identifier,
-        payload,
-        subTopic.title,
-        subTopic.description,
-        ['forum', 'subtopic', 'qforum']
-      ),
-    };
-  },
-
-  async publishPost(post: Post, ownerName?: string) {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const { identifier } = this.buildPostPublishResource(post, resolvedOwner);
-
-    await publishPayload(
-      resolvedOwner,
-      identifier,
       {
-        version: 1,
-        type: 'post',
-        status: 'active',
-        updatedAt: Date.now(),
-        post,
-      },
-      `Forum post ${post.id}`,
-      'Qortal discussion board post',
-      ['forum', 'post', 'qforum']
+        title: subTopic.title,
+        description: subTopic.description,
+        tags: ['forum', 'subtopic', 'qforum'],
+      }
     );
-
-    await verifyPublication(resolvedOwner, identifier, 'post');
   },
 
-  buildPostPublishResource(post: Post, ownerName: string) {
-    const identifier = toPostIdentifier(post);
-    const payload: PostPayload = {
-      version: 1,
-      type: 'post',
-      status: 'active',
-      updatedAt: Date.now(),
-      post,
-    };
-
-    return {
-      identifier,
-      resource: toPublishResource(
-        ownerName,
-        identifier,
-        payload,
-        `Forum post ${post.id}`,
-        'Qortal discussion board post',
-        ['forum', 'post', 'qforum']
-      ),
-    };
-  },
-
-  async deletePost(post: Post, ownerName?: string) {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const identifier = toPostIdentifier(post);
-    const legacyIdentifier = toLegacyPostIdentifier(post);
-    const payload: PostPayload = {
-      version: 1,
-      type: 'post',
-      status: 'deleted',
-      updatedAt: Date.now(),
-      post,
-    };
-
-    await publishPayload(
-      resolvedOwner,
-      identifier,
-      payload,
-      `Delete forum post ${post.id}`,
-      'Qortal discussion board delete marker',
-      ['forum', 'post', 'qforum', 'delete']
+  buildPostPublication(
+    post: Post,
+    ownerName: string,
+    status: PostPayload['status'] = 'active'
+  ): ForumPublication {
+    const isDeleted = status === 'deleted';
+    return toPublication(
+      ownerName,
+      toPostIdentifier(post.subTopicId, post.id),
+      { version: 1, type: 'post', status, updatedAt: Date.now(), post },
+      {
+        title: `${isDeleted ? 'Delete forum post' : 'Forum post'} ${post.id}`,
+        description: isDeleted
+          ? 'Qortal discussion board delete marker'
+          : 'Qortal discussion board post',
+        tags: ['forum', 'post', 'qforum', ...(isDeleted ? ['delete'] : [])],
+      }
     );
-
-    await verifyPublication(resolvedOwner, identifier, 'post');
-
-    // Publish a legacy tombstone too so older post identifiers stop reappearing
-    // while the thread gradually migrates to thread-scoped identifiers.
-    if (legacyIdentifier !== identifier) {
-      await publishPayload(
-        resolvedOwner,
-        legacyIdentifier,
-        payload,
-        `Delete forum post ${post.id}`,
-        'Qortal discussion board delete marker',
-        ['forum', 'post', 'qforum', 'delete', 'legacy']
-      );
-    }
   },
 
   async publishPostImage(
     file: File,
-    ownerName?: string
+    ownerName: string
   ): Promise<ForumPostImageReference> {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const imageId = generateForumEntityId('image', resolvedOwner);
-    const identifier = toImageIdentifier(imageId);
+    const imageId = generateForumEntityId('image', ownerName);
+    const identifier = `${IMAGE_PREFIX}${imageId}`;
     assertIdentifierLength(identifier);
 
-    await requestQortal<unknown>(
-      {
-        action: 'PUBLISH_QDN_RESOURCE',
-        service: FORUM_IMAGE_SERVICE,
-        name: resolvedOwner,
-        identifier,
-        filename: file.name,
-        file,
-      },
-      {
-        timeoutMs: IMAGE_PUBLISH_TIMEOUT_MS,
-      }
-    );
+    await requestQortal<unknown>({
+      action: 'PUBLISH_QDN_RESOURCE',
+      service: FORUM_IMAGE_SERVICE,
+      name: ownerName,
+      identifier,
+      filename: file.name,
+      file,
+    });
 
     return {
       service: FORUM_IMAGE_SERVICE,
-      name: resolvedOwner,
+      name: ownerName,
       identifier,
       filename: file.name,
     };
@@ -1038,30 +424,24 @@ export const forumQdnService = {
 
   async publishPostAttachment(
     file: File,
-    ownerName?: string
+    ownerName: string
   ): Promise<ForumPostAttachmentReference> {
-    const resolvedOwner = await resolveOwnerName(ownerName);
-    const attachmentId = generateForumEntityId('attachment', resolvedOwner);
-    const identifier = toAttachmentIdentifier(attachmentId);
+    const attachmentId = generateForumEntityId('attachment', ownerName);
+    const identifier = `${ATTACHMENT_PREFIX}${attachmentId}`;
     assertIdentifierLength(identifier);
 
-    await requestQortal<unknown>(
-      {
-        action: 'PUBLISH_QDN_RESOURCE',
-        service: 'FILE',
-        name: resolvedOwner,
-        identifier,
-        filename: file.name,
-        file,
-      },
-      {
-        timeoutMs: IMAGE_PUBLISH_TIMEOUT_MS,
-      }
-    );
+    await requestQortal<unknown>({
+      action: 'PUBLISH_QDN_RESOURCE',
+      service: 'FILE',
+      name: ownerName,
+      identifier,
+      filename: file.name,
+      file,
+    });
 
     return {
       service: 'FILE',
-      name: resolvedOwner,
+      name: ownerName,
       identifier,
       filename: file.name,
       mimeType: file.type || 'application/octet-stream',

@@ -1,6 +1,8 @@
 export type ForumMutationResult = {
   ok: boolean;
   error?: string;
+  /** The action succeeded, but not completely. */
+  warning?: string;
   subTopicId?: string;
 };
 

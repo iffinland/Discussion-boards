@@ -1,25 +1,35 @@
-import { useCallback } from 'react';
-import type { Dispatch, SetStateAction } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 
-import { generateForumEntityId } from '../../../services/forum/forumId';
 import {
   getAttachmentExtension,
   getAttachmentSizeLimit,
   isAllowedAttachmentFile,
 } from '../../../services/forum/attachments';
 import { canAccessSubTopic } from '../../../services/forum/forumAccess';
+import { generateForumEntityId } from '../../../services/forum/forumId';
+import {
+  isAdminRole,
+  isModeratorRole,
+  isSuperAdminRole,
+} from '../../../services/forum/forumRoles';
 import { encodeQdnImageTag } from '../../../services/forum/richText';
-import { threadPostCache } from '../../../services/forum/threadPostCache';
-import { recordRecentPostMutation } from '../../../services/forum/postReconciliation';
-import { publishMultipleQortalResources } from '../../../services/qortal/qortalClient';
-import { forumQdnService } from '../../../services/qdn/forumQdnService';
-import type {
-  ThreadSearchSnapshot,
-  TopicDirectorySnapshot,
-} from '../../../services/qdn/forumSearchIndexService';
+import {
+  forumQdnService,
+  type ForumPublication,
+  type ForumStructure,
+  type ForumThread,
+} from '../../../services/qdn/forumQdnService';
+import { rememberPublication } from '../../../services/qdn/forumRecords';
+import {
+  forumRolesService,
+  type ForumAuthority,
+} from '../../../services/qdn/forumRolesService';
 import { forumSearchIndexService } from '../../../services/qdn/forumSearchIndexService';
-import { forumRolesService } from '../../../services/qdn/forumRolesService';
-import { writeThreadIndexCache } from '../../../services/qdn/threadIndexCache';
+import {
+  publishQortalResources,
+  QortalTimeoutError,
+  type QortalResourceToPublish,
+} from '../../../services/qortal/qortalClient';
 import type {
   ForumRoleRegistry,
   Post,
@@ -39,30 +49,37 @@ import type {
 
 type UseForumCommandsParams = {
   currentUser: User;
-  isAuthenticated: boolean;
+  /** The registered name to publish under, if the account has one. */
+  publishingName: string | null;
   authenticatedAddress: string | null;
-  roleRegistry: ForumRoleRegistry;
-  topics: Topic[];
-  subTopics: SubTopic[];
+  authority: ForumAuthority;
   posts: Post[];
-  setTopicDirectoryIndex: Dispatch<
-    SetStateAction<TopicDirectorySnapshot | null>
-  >;
-  setThreadSearchIndexes: Dispatch<
-    SetStateAction<Record<string, ThreadSearchSnapshot>>
-  >;
-  setRoleRegistry: Dispatch<SetStateAction<ForumRoleRegistry>>;
-  setUsers: Dispatch<SetStateAction<User[]>>;
-  setTopics: Dispatch<SetStateAction<Topic[]>>;
-  setSubTopics: Dispatch<SetStateAction<SubTopic[]>>;
-  setPosts: Dispatch<SetStateAction<Post[]>>;
+  reloadAuthority: () => Promise<ForumAuthority>;
+  reloadStructure: (
+    roles: ForumAuthority['rolesByName']
+  ) => Promise<ForumStructure>;
+  reloadThread: (subTopicId: string) => Promise<ForumThread>;
 };
 
-const ensureCurrentUserPresent = (users: User[], currentUser: User) => {
-  return users.some((user) => user.id === currentUser.id)
-    ? users
-    : [currentUser, ...users];
+type TopicSettings = {
+  title: string;
+  description: string;
+  status: Topic['status'];
+  subTopicAccess: TopicAccess;
+  allowedAddresses: string[];
 };
+
+type StructureChange = {
+  topics?: Topic[];
+  subTopics?: SubTopic[];
+};
+
+type PostChange = { post: Post; status?: 'active' | 'deleted' };
+
+/** A problem the user can read and act on. */
+class CommandError extends Error {}
+
+const TOPIC_DESCRIPTION_MAX_LENGTH = 250;
 
 const normalizeAddressList = (input: string[]) => {
   const seen = new Set<string>();
@@ -81,18 +98,6 @@ const normalizeAddressList = (input: string[]) => {
   return next;
 };
 
-const isAdminRole = (role: User['role']) =>
-  role === 'Admin' || role === 'SuperAdmin' || role === 'SysOp';
-const isModeratorRole = (role: User['role']) =>
-  role === 'Moderator' ||
-  role === 'Admin' ||
-  role === 'SuperAdmin' ||
-  role === 'SysOp';
-const isSuperAdminRole = (role: User['role']) =>
-  role === 'SuperAdmin' || role === 'SysOp';
-const isSysOpRole = (role: User['role']) => role === 'SysOp';
-const TOPIC_DESCRIPTION_MAX_LENGTH = 250;
-
 const normalizePollDraft = (draft: ForumPollDraft | null) => {
   if (!draft) {
     return null;
@@ -110,22 +115,22 @@ const normalizePollDraft = (draft: ForumPollDraft | null) => {
   }
 
   if (!question) {
-    throw new Error('Poll question is required.');
+    throw new CommandError('Poll question is required.');
   }
 
   if (options.length < 2) {
-    throw new Error('Poll requires at least two answer options.');
+    throw new CommandError('Poll requires at least two answer options.');
   }
 
   let closesAt: string | null = null;
   if (draft.closesAt) {
     const closesAtDate = new Date(draft.closesAt);
     if (Number.isNaN(closesAtDate.getTime())) {
-      throw new Error('Poll closing date is invalid.');
+      throw new CommandError('Poll closing date is invalid.');
     }
 
     if (closesAtDate.getTime() <= Date.now()) {
-      throw new Error('Poll closing date must be in the future.');
+      throw new CommandError('Poll closing date must be in the future.');
     }
 
     closesAt = closesAtDate.toISOString();
@@ -149,9 +154,6 @@ const isPollClosed = (poll: PostPoll) => {
     poll.closesAt && new Date(poll.closesAt).getTime() <= Date.now()
   );
 };
-
-const sortTopicsByOrder = (items: Topic[]) =>
-  [...items].sort((a, b) => a.sortOrder - b.sortOrder);
 
 const canCreateSubTopicForTopic = (
   topic: Topic,
@@ -184,355 +186,342 @@ const canCreateSubTopicForTopic = (
   }
 };
 
+const validateText = (label: string, title: string, description: string) => {
+  if (!title.trim() || !description.trim()) {
+    throw new CommandError(`${label} title and description are required.`);
+  }
+  if (description.trim().length > TOPIC_DESCRIPTION_MAX_LENGTH) {
+    throw new CommandError(
+      `${label} description must be ${TOPIC_DESCRIPTION_MAX_LENGTH} characters or less.`
+    );
+  }
+};
+
+const validateAccess = (access: TopicAccess, allowedAddresses: string[]) => {
+  if (access === 'custom' && allowedAddresses.length === 0) {
+    throw new CommandError(
+      'Add at least one wallet address for specific-wallet access.'
+    );
+  }
+};
+
+const isSameText = (a: string, b: string) =>
+  a.trim().toLowerCase() === b.trim().toLowerCase();
+
+const mergeById = <T extends { id: string }>(items: T[], changed: T[] = []) => {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  changed.forEach((item) => byId.set(item.id, item));
+  return [...byId.values()];
+};
+
+const toFailure = (error: unknown, fallback: string): ForumMutationResult => {
+  if (error instanceof QortalTimeoutError) {
+    return {
+      ok: false,
+      error:
+        'Hub did not report the result in time. Check whether the change has appeared before trying again.',
+    };
+  }
+  return {
+    ok: false,
+    error: error instanceof Error && error.message ? error.message : fallback,
+  };
+};
+
+/**
+ * Publishes the documents with one approval. Index files are only read by
+ * versions before 1.2.0, so a failed index does not make the action fail.
+ */
+const publishDocuments = async (
+  name: string,
+  publications: ForumPublication[],
+  indexes: QortalResourceToPublish[]
+): Promise<ForumMutationResult> => {
+  const outcome = await publishQortalResources([
+    ...publications.map((item) => item.resource),
+    ...indexes,
+  ]);
+  const isPublished = (item: ForumPublication) =>
+    outcome.published.includes(item.resource.identifier);
+  const reasonFor = (item: ForumPublication) =>
+    outcome.failed.find(
+      (entry) => entry.identifier === item.resource.identifier
+    )?.reason ?? 'Publishing failed.';
+
+  publications.filter(isPublished).forEach((item) => {
+    rememberPublication({
+      name,
+      identifier: item.resource.identifier,
+      payload: item.payload,
+      publishedAt: item.payload.updatedAt,
+    });
+  });
+
+  const failed = publications.filter((item) => !isPublished(item));
+  if (failed.length === publications.length) {
+    throw new CommandError(reasonFor(failed[0]));
+  }
+  return failed.length > 0
+    ? {
+        ok: true,
+        warning: `${failed.length} of ${publications.length} changes were not published: ${reasonFor(failed[0])}`,
+      }
+    : { ok: true };
+};
+
 export const useForumCommands = ({
   currentUser,
-  isAuthenticated,
+  publishingName,
   authenticatedAddress,
-  roleRegistry,
-  topics,
-  subTopics,
+  authority,
   posts,
-  setTopicDirectoryIndex,
-  setThreadSearchIndexes,
-  setRoleRegistry,
-  setUsers,
-  setTopics,
-  setSubTopics,
-  setPosts,
+  reloadAuthority,
+  reloadStructure,
+  reloadThread,
 }: UseForumCommandsParams) => {
-  const syncThreadSearchIndex = useCallback(
-    async (subTopicId: string, nextPosts: Post[]) => {
+  const { rolesByName } = authority;
+  const runningRef = useRef(new Set<string>());
+  const publisherError = authenticatedAddress
+    ? 'Your account has no registered Qortal name. Register a name in Hub before publishing.'
+    : 'Authenticate with Qortal first.';
+
+  /** Runs one command at a time per key and turns errors into a result. */
+  const run = useCallback(
+    async (
+      key: string,
+      fallbackError: string,
+      command: (name: string) => Promise<ForumMutationResult>
+    ): Promise<ForumMutationResult> => {
+      if (!publishingName) {
+        return { ok: false, error: publisherError };
+      }
+      if (runningRef.current.has(key)) {
+        return { ok: false, error: 'This action is already in progress.' };
+      }
+
+      runningRef.current.add(key);
       try {
-        const snapshot = await forumSearchIndexService.publishThreadIndex(
-          subTopicId,
-          nextPosts,
-          currentUser.username
-        );
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [subTopicId]: snapshot,
-        }));
-        writeThreadIndexCache(subTopicId, snapshot);
-      } catch {
-        // Keep forum mutations successful even if index publish lags behind.
+        return await command(publishingName);
+      } catch (error) {
+        return toFailure(error, fallbackError);
+      } finally {
+        runningRef.current.delete(key);
       }
     },
-    [currentUser.username, setThreadSearchIndexes]
+    [publisherError, publishingName]
   );
 
-  const buildTopicDirectoryIndexResource = useCallback(
-    (nextTopics: Topic[], nextSubTopics: SubTopic[]) =>
-      forumSearchIndexService.buildTopicDirectoryIndexPublishResource(
-        nextTopics,
-        nextSubTopics,
-        currentUser.username
-      ),
-    [currentUser.username]
+  /** Applies a change to the current published state, never to a stale copy. */
+  const changeStructure = useCallback(
+    async (
+      name: string,
+      change: (current: ForumStructure) => StructureChange
+    ): Promise<ForumMutationResult> => {
+      const current = await reloadStructure(rolesByName);
+      const { topics = [], subTopics = [] } = change(current);
+      const publications = [
+        ...topics.map((topic) =>
+          forumQdnService.buildTopicPublication(topic, name)
+        ),
+        ...subTopics.map((subTopic) =>
+          forumQdnService.buildSubTopicPublication(subTopic, name)
+        ),
+      ];
+      if (publications.length === 0) {
+        return { ok: true };
+      }
+      if (
+        [...topics, ...subTopics].some((item) =>
+          current.incompleteIds.includes(item.id)
+        )
+      ) {
+        throw new CommandError(
+          'The newest version is still being downloaded to this node. Try again in a moment.'
+        );
+      }
+
+      // An index built from incomplete data would hide topics in old versions.
+      const indexes = current.isIncomplete
+        ? []
+        : [
+            forumSearchIndexService.buildTopicDirectoryIndexPublishResource(
+              mergeById(current.topics, topics).sort(
+                (a, b) => a.sortOrder - b.sortOrder
+              ),
+              mergeById(current.subTopics, subTopics),
+              name
+            ),
+          ];
+      const result = await publishDocuments(name, publications, indexes);
+      await reloadStructure(rolesByName).catch(() => undefined);
+      return result;
+    },
+    [reloadStructure, rolesByName]
   );
 
-  const buildThreadIndexResource = useCallback(
-    (subTopicId: string, nextPosts: Post[]) =>
-      forumSearchIndexService.buildThreadIndexPublishResource(
-        subTopicId,
-        nextPosts,
-        currentUser.username
-      ),
-    [currentUser.username]
+  const changeThread = useCallback(
+    async (
+      name: string,
+      subTopicId: string,
+      change: (current: ForumThread) => PostChange
+    ): Promise<ForumMutationResult> => {
+      const current = await reloadThread(subTopicId);
+      const { post, status = 'active' } = change(current);
+      const nextPosts = mergeById(current.posts, [post]).filter(
+        (item) => status === 'active' || item.id !== post.id
+      );
+      const indexes = current.isIncomplete
+        ? []
+        : [
+            forumSearchIndexService.buildThreadIndexPublishResource(
+              subTopicId,
+              nextPosts,
+              name
+            ),
+          ];
+      const result = await publishDocuments(
+        name,
+        [forumQdnService.buildPostPublication(post, name, status)],
+        indexes
+      );
+      await reloadThread(subTopicId).catch(() => undefined);
+      return result;
+    },
+    [reloadThread]
+  );
+
+  const changePost = useCallback(
+    (
+      postId: string,
+      fallbackError: string,
+      change: (target: Post, name: string) => PostChange
+    ) =>
+      run(`post:${postId}`, fallbackError, async (name) => {
+        const known = posts.find((post) => post.id === postId);
+        if (!known) {
+          throw new CommandError('Post not found.');
+        }
+        return changeThread(name, known.subTopicId, (thread) => {
+          const target = thread.posts.find((post) => post.id === postId);
+          if (!target) {
+            throw new CommandError('This post is no longer available.');
+          }
+          return change(target, name);
+        });
+      }),
+    [changeThread, posts, run]
   );
 
   const createTopic = useCallback(
-    async (input: {
-      title: string;
-      description: string;
-      status: Topic['status'];
-      subTopicAccess: TopicAccess;
-      allowedAddresses: string[];
-      isPoll?: boolean;
-    }): Promise<ForumMutationResult> => {
-      const title = input.title.trim();
-      const description = input.description.trim();
-      const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+    (input: TopicSettings) =>
+      run('create-topic', 'Failed to publish topic.', async (name) => {
+        if (!isAdminRole(currentUser.role)) {
+          throw new CommandError(
+            'Only admins, Super Admins and SysOp can create main topics.'
+          );
+        }
+        validateText('Main topic', input.title, input.description);
+        const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+        validateAccess(input.subTopicAccess, allowedAddresses);
 
-      if (!title || !description) {
-        return { ok: false, error: 'Title and description are required.' };
-      }
-
-      if (description.length > TOPIC_DESCRIPTION_MAX_LENGTH) {
-        return {
-          ok: false,
-          error: `Description must be ${TOPIC_DESCRIPTION_MAX_LENGTH} characters or less.`,
-        };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isAdminRole(currentUser.role)) {
-        return {
-          ok: false,
-          error: 'Only admins, Super Admins and SysOp can create main topics.',
-        };
-      }
-
-      if (input.subTopicAccess === 'custom' && allowedAddresses.length === 0) {
-        return {
-          ok: false,
-          error: 'Add at least one wallet address for custom topic access.',
-        };
-      }
-
-      const duplicate = topics.some(
-        (topic) => topic.title.toLowerCase() === title.toLowerCase()
-      );
-      if (duplicate) {
-        return { ok: false, error: 'A topic with this title already exists.' };
-      }
-
-      const createdAt = new Date().toISOString();
-      const newTopic: Topic = {
-        id: generateForumEntityId('topic', currentUser.username),
-        title,
-        description,
-        createdByUserId: currentUser.id,
-        createdAt,
-        sortOrder:
-          topics.length > 0
-            ? Math.max(...topics.map((topic) => topic.sortOrder)) + 1
-            : 0,
-        status: input.status,
-        visibility: 'visible',
-        subTopicAccess: input.subTopicAccess,
-        allowedAddresses,
-      };
-
-      try {
-        const nextTopics = [newTopic, ...topics];
-        const topicResource = forumQdnService.buildTopicPublishResource(
-          newTopic,
-          currentUser.username
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          nextTopics,
-          subTopics
-        );
-        await publishMultipleQortalResources([
-          topicResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        setTopics((current) => [newTopic, ...current]);
-        setUsers((current) => ensureCurrentUserPresent(current, currentUser));
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to publish topic.',
-        };
-      }
-    },
-    [
-      currentUser,
-      isAuthenticated,
-      buildTopicDirectoryIndexResource,
-      subTopics,
-      setTopicDirectoryIndex,
-      setTopics,
-      setUsers,
-      topics,
-    ]
+        return changeStructure(name, ({ topics }) => {
+          if (topics.some((topic) => isSameText(topic.title, input.title))) {
+            throw new CommandError('A topic with this title already exists.');
+          }
+          return {
+            topics: [
+              {
+                id: generateForumEntityId('topic', name),
+                title: input.title.trim(),
+                description: input.description.trim(),
+                createdByUserId: name,
+                createdAt: new Date().toISOString(),
+                sortOrder:
+                  Math.max(-1, ...topics.map((topic) => topic.sortOrder)) + 1,
+                status: input.status,
+                visibility: 'visible',
+                subTopicAccess: input.subTopicAccess,
+                allowedAddresses,
+              },
+            ],
+          };
+        });
+      }),
+    [changeStructure, currentUser.role, run]
   );
 
   const reorderTopics = useCallback(
-    async (orderedTopicIds: string[]): Promise<ForumMutationResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isSuperAdminRole(currentUser.role)) {
-        return {
-          ok: false,
-          error: 'Only Super Admins and SysOp can reorder main topics.',
-        };
-      }
-
-      if (orderedTopicIds.length !== topics.length) {
-        return { ok: false, error: 'Topic reorder payload is incomplete.' };
-      }
-
-      const topicMap = new Map(topics.map((topic) => [topic.id, topic]));
-      const reorderedTopics = orderedTopicIds.map((topicId, index) => {
-        const topic = topicMap.get(topicId);
-        if (!topic) {
-          throw new Error('Topic reorder contains an unknown topic id.');
+    (orderedTopicIds: string[]) =>
+      run('reorder-topics', 'Failed to reorder topics.', async (name) => {
+        if (!isSuperAdminRole(currentUser.role)) {
+          throw new CommandError(
+            'Only Super Admins and SysOp can reorder main topics.'
+          );
         }
-
-        return {
-          ...topic,
-          sortOrder: index,
-        };
-      });
-
-      try {
-        const topicResources = reorderedTopics.map((topic) =>
-          forumQdnService.buildTopicPublishResource(topic, currentUser.username)
-        );
-        const nextTopics = sortTopicsByOrder(reorderedTopics);
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          nextTopics,
-          subTopics
-        );
-        await publishMultipleQortalResources([
-          ...topicResources.map((item) => item.resource),
-          topicDirectoryResource.resource,
-        ]);
-
-        setTopics(nextTopics);
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to reorder topics.',
-        };
-      }
-    },
-    [
-      currentUser.role,
-      currentUser.username,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setTopicDirectoryIndex,
-      setTopics,
-      subTopics,
-      topics,
-    ]
+        return changeStructure(name, ({ topics }) => {
+          if (
+            orderedTopicIds.length !== topics.length ||
+            topics.some((topic) => !orderedTopicIds.includes(topic.id))
+          ) {
+            throw new CommandError(
+              'The topic list has changed. Check the order and try again.'
+            );
+          }
+          return {
+            topics: topics
+              .filter(
+                (topic) => topic.sortOrder !== orderedTopicIds.indexOf(topic.id)
+              )
+              .map((topic) => ({
+                ...topic,
+                sortOrder: orderedTopicIds.indexOf(topic.id),
+              })),
+          };
+        });
+      }),
+    [changeStructure, currentUser.role, run]
   );
 
   const reorderPinnedSubTopics = useCallback(
-    async (input: {
-      topicId: string;
-      orderedPinnedSubTopicIds: string[];
-    }): Promise<ForumMutationResult> => {
-      const topicId = input.topicId.trim();
-      if (!topicId) {
-        return { ok: false, error: 'Main topic id is required.' };
-      }
+    (input: { topicId: string; orderedPinnedSubTopicIds: string[] }) =>
+      run(
+        'reorder-subtopics',
+        'Failed to reorder pinned sub-topics.',
+        async (name) => {
+          if (!isSuperAdminRole(currentUser.role)) {
+            throw new CommandError(
+              'Only Super Admins and SysOp can reorder pinned sub-topics.'
+            );
+          }
+          const orderedIds = input.orderedPinnedSubTopicIds;
+          const firstMs = Date.now() - orderedIds.length * 1000;
 
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isSuperAdminRole(currentUser.role)) {
-        return {
-          ok: false,
-          error: 'Only Super Admins and SysOp can reorder pinned sub-topics.',
-        };
-      }
-
-      if (!topics.some((topic) => topic.id === topicId)) {
-        return { ok: false, error: 'Main topic not found.' };
-      }
-
-      const pinnedInTopic = subTopics.filter(
-        (subTopic) => subTopic.topicId === topicId && subTopic.isPinned
-      );
-
-      if (pinnedInTopic.length < 2) {
-        return { ok: true };
-      }
-
-      if (input.orderedPinnedSubTopicIds.length !== pinnedInTopic.length) {
-        return {
-          ok: false,
-          error: 'Pinned sub-topic reorder payload is incomplete.',
-        };
-      }
-
-      const pinnedIdSet = new Set(pinnedInTopic.map((subTopic) => subTopic.id));
-      const orderedIdSet = new Set(input.orderedPinnedSubTopicIds);
-      if (
-        orderedIdSet.size !== pinnedIdSet.size ||
-        [...orderedIdSet].some((id) => !pinnedIdSet.has(id))
-      ) {
-        return {
-          ok: false,
-          error: 'Pinned sub-topic reorder contains unknown sub-topic id.',
-        };
-      }
-
-      const pinnedMap = new Map(
-        pinnedInTopic.map((subTopic) => [subTopic.id, subTopic])
-      );
-      const baseTimestampMs =
-        Date.now() - input.orderedPinnedSubTopicIds.length * 1000;
-
-      try {
-        const reorderedPinned = input.orderedPinnedSubTopicIds.map(
-          (subTopicId, index) => {
-            const target = pinnedMap.get(subTopicId);
-            if (!target) {
-              throw new Error(
-                'Pinned sub-topic reorder contains an unknown sub-topic id.'
+          return changeStructure(name, ({ subTopics }) => {
+            const pinned = subTopics.filter(
+              (item) => item.topicId === input.topicId && item.isPinned
+            );
+            if (
+              pinned.length !== orderedIds.length ||
+              pinned.some((item) => !orderedIds.includes(item.id))
+            ) {
+              throw new CommandError(
+                'The pinned sub-topics have changed. Check the order and try again.'
               );
             }
-
-            return {
-              ...target,
-              pinnedAt: new Date(baseTimestampMs + index * 1000).toISOString(),
-            };
-          }
-        );
-
-        const reorderedPinnedMap = new Map(
-          reorderedPinned.map((subTopic) => [subTopic.id, subTopic])
-        );
-        const nextSubTopics = subTopics.map(
-          (subTopic) => reorderedPinnedMap.get(subTopic.id) ?? subTopic
-        );
-        const subTopicResources = reorderedPinned.map((subTopic) =>
-          forumQdnService.buildSubTopicPublishResource(
-            subTopic,
-            currentUser.username
-          )
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          topics,
-          nextSubTopics
-        );
-        await publishMultipleQortalResources([
-          ...subTopicResources.map((resource) => resource.resource),
-          topicDirectoryResource.resource,
-        ]);
-
-        setSubTopics(nextSubTopics);
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to reorder pinned sub-topics.',
-        };
-      }
-    },
-    [
-      currentUser.role,
-      currentUser.username,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setSubTopics,
-      setTopicDirectoryIndex,
-      subTopics,
-      topics,
-    ]
+            return pinned.length < 2
+              ? {}
+              : {
+                  subTopics: pinned.map((item) => ({
+                    ...item,
+                    pinnedAt: new Date(
+                      firstMs + orderedIds.indexOf(item.id) * 1000
+                    ).toISOString(),
+                  })),
+                };
+          });
+        }
+      ),
+    [changeStructure, currentUser.role, run]
   );
 
   const createSubTopic = useCallback(
@@ -544,241 +533,125 @@ export const useForumCommands = ({
       allowedAddresses: string[];
       isPoll?: boolean;
     }): Promise<ForumMutationResult> => {
-      const title = input.title.trim();
-      const description = input.description.trim();
-      const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+      let subTopicId: string | undefined;
+      const result = await run(
+        'create-subtopic',
+        'Failed to publish sub-topic.',
+        async (name) => {
+          validateText('Sub-topic', input.title, input.description);
+          const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+          validateAccess(input.access, allowedAddresses);
 
-      if (!title || !description) {
-        return { ok: false, error: 'Title and description are required.' };
-      }
+          return changeStructure(name, ({ topics, subTopics }) => {
+            const parent = topics.find((topic) => topic.id === input.topicId);
+            if (!parent) {
+              throw new CommandError('Main topic not found.');
+            }
+            if (
+              !canCreateSubTopicForTopic(
+                parent,
+                currentUser,
+                authenticatedAddress
+              )
+            ) {
+              throw new CommandError(
+                'You do not have permission to create a sub-topic under this main topic.'
+              );
+            }
+            if (
+              subTopics.some(
+                (item) =>
+                  item.topicId === parent.id &&
+                  isSameText(item.title, input.title)
+              )
+            ) {
+              throw new CommandError(
+                'This sub-topic title already exists under selected main topic.'
+              );
+            }
 
-      if (description.length > TOPIC_DESCRIPTION_MAX_LENGTH) {
-        return {
-          ok: false,
-          error: `Description must be ${TOPIC_DESCRIPTION_MAX_LENGTH} characters or less.`,
-        };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!topics.some((topic) => topic.id === input.topicId)) {
-        return { ok: false, error: 'Main topic not found.' };
-      }
-
-      const parentTopic = topics.find((topic) => topic.id === input.topicId);
-      if (!parentTopic) {
-        return { ok: false, error: 'Main topic not found.' };
-      }
-
-      if (
-        !canCreateSubTopicForTopic(
-          parentTopic,
-          currentUser,
-          authenticatedAddress
-        )
-      ) {
-        return {
-          ok: false,
-          error:
-            'You do not have permission to create a sub-topic under this main topic.',
-        };
-      }
-
-      if (input.access === 'custom' && allowedAddresses.length === 0) {
-        return {
-          ok: false,
-          error: 'Add at least one wallet address for custom sub-topic access.',
-        };
-      }
-
-      const duplicate = subTopics.some(
-        (subTopic) =>
-          subTopic.topicId === input.topicId &&
-          subTopic.title.toLowerCase() === title.toLowerCase()
+            const createdAt = new Date().toISOString();
+            subTopicId = generateForumEntityId('subtopic', name);
+            return {
+              subTopics: [
+                {
+                  id: subTopicId,
+                  topicId: parent.id,
+                  title: input.title.trim(),
+                  description: input.description.trim(),
+                  authorUserId: name,
+                  createdAt,
+                  lastPostAt: createdAt,
+                  lastPostAuthorUserId: name,
+                  isPinned: false,
+                  pinnedAt: null,
+                  isSolved: false,
+                  solvedAt: null,
+                  solvedByUserId: null,
+                  isPoll: input.isPoll === true,
+                  access: input.access,
+                  allowedAddresses,
+                  status: 'open',
+                  visibility: 'visible',
+                  lastModerationAction: null,
+                  lastModerationReason: null,
+                  lastModeratedByUserId: null,
+                  lastModeratedAt: null,
+                },
+              ],
+            };
+          });
+        }
       );
-      if (duplicate) {
-        return {
-          ok: false,
-          error:
-            'This sub-topic title already exists under selected main topic.',
-        };
-      }
-
-      const createdAt = new Date().toISOString();
-      const newSubTopic: SubTopic = {
-        id: generateForumEntityId('subtopic', currentUser.username),
-        topicId: input.topicId,
-        title,
-        description,
-        authorUserId: currentUser.id,
-        createdAt,
-        lastPostAt: createdAt,
-        lastPostAuthorUserId: currentUser.id,
-        isPinned: false,
-        pinnedAt: null,
-        isSolved: false,
-        solvedAt: null,
-        solvedByUserId: null,
-        isPoll: input.isPoll === true,
-        access: input.access,
-        allowedAddresses,
-        status: 'open',
-        visibility: 'visible',
-        lastModerationAction: null,
-        lastModerationReason: null,
-        lastModeratedByUserId: null,
-        lastModeratedAt: null,
-      };
-
-      try {
-        const nextSubTopics = [newSubTopic, ...subTopics];
-        const subTopicResource = forumQdnService.buildSubTopicPublishResource(
-          newSubTopic,
-          currentUser.username
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          topics,
-          nextSubTopics
-        );
-        await publishMultipleQortalResources([
-          subTopicResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        setSubTopics((current) => [newSubTopic, ...current]);
-        setUsers((current) => ensureCurrentUserPresent(current, currentUser));
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true, subTopicId: newSubTopic.id };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to publish sub-topic.',
-        };
-      }
+      return result.ok ? { ...result, subTopicId } : result;
     },
-    [
-      currentUser,
-      authenticatedAddress,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setTopicDirectoryIndex,
-      setSubTopics,
-      setUsers,
-      subTopics,
-      topics,
-    ]
+    [authenticatedAddress, changeStructure, currentUser, run]
   );
 
   const updateTopicSettings = useCallback(
-    async (input: {
-      topicId: string;
-      title: string;
-      description: string;
-      status: Topic['status'];
-      visibility: Topic['visibility'];
-      subTopicAccess: TopicAccess;
-      allowedAddresses: string[];
-    }): Promise<ForumMutationResult> => {
-      const target = topics.find((topic) => topic.id === input.topicId);
-      if (!target) {
-        return { ok: false, error: 'Main topic not found.' };
+    (
+      input: TopicSettings & {
+        topicId: string;
+        visibility: Topic['visibility'];
       }
+    ) =>
+      run(
+        `topic:${input.topicId}`,
+        'Failed to update main topic.',
+        async (name) => {
+          if (!isAdminRole(currentUser.role)) {
+            throw new CommandError('Only admins can manage main topics.');
+          }
+          validateText('Main topic', input.title, input.description);
+          const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+          validateAccess(input.subTopicAccess, allowedAddresses);
 
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isAdminRole(currentUser.role)) {
-        return { ok: false, error: 'Only admins can manage main topics.' };
-      }
-
-      const title = input.title.trim();
-      const description = input.description.trim();
-      if (!title || !description) {
-        return {
-          ok: false,
-          error: 'Main topic title and description are required.',
-        };
-      }
-
-      if (description.length > TOPIC_DESCRIPTION_MAX_LENGTH) {
-        return {
-          ok: false,
-          error: `Main topic description must be ${TOPIC_DESCRIPTION_MAX_LENGTH} characters or less.`,
-        };
-      }
-
-      const allowedAddresses = normalizeAddressList(input.allowedAddresses);
-      if (input.subTopicAccess === 'custom' && allowedAddresses.length === 0) {
-        return {
-          ok: false,
-          error: 'Add at least one wallet address for custom topic access.',
-        };
-      }
-
-      const updatedTopic: Topic = {
-        ...target,
-        title,
-        description,
-        status: input.status,
-        visibility: input.visibility,
-        subTopicAccess: input.subTopicAccess,
-        allowedAddresses,
-      };
-
-      try {
-        const nextTopics = topics.map((topic) =>
-          topic.id === target.id ? updatedTopic : topic
-        );
-        const topicResource = forumQdnService.buildTopicPublishResource(
-          updatedTopic,
-          currentUser.username
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          nextTopics,
-          subTopics
-        );
-        await publishMultipleQortalResources([
-          topicResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        setTopics((current) =>
-          current.map((topic) =>
-            topic.id === target.id ? updatedTopic : topic
-          )
-        );
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to update main topic.',
-        };
-      }
-    },
-    [
-      currentUser.role,
-      currentUser.username,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setTopicDirectoryIndex,
-      setTopics,
-      subTopics,
-      topics,
-    ]
+          return changeStructure(name, ({ topics }) => {
+            const target = topics.find((topic) => topic.id === input.topicId);
+            if (!target) {
+              throw new CommandError('Main topic not found.');
+            }
+            return {
+              topics: [
+                {
+                  ...target,
+                  title: input.title.trim(),
+                  description: input.description.trim(),
+                  status: input.status,
+                  visibility: input.visibility,
+                  subTopicAccess: input.subTopicAccess,
+                  allowedAddresses,
+                },
+              ],
+            };
+          });
+        }
+      ),
+    [changeStructure, currentUser.role, run]
   );
 
   const updateSubTopicSettings = useCallback(
-    async (input: {
+    (input: {
       subTopicId: string;
       topicId?: string;
       title: string;
@@ -791,1259 +664,489 @@ export const useForumCommands = ({
       access: TopicAccess;
       allowedAddresses: string[];
       moderationReason?: string | null;
-    }): Promise<ForumMutationResult> => {
-      const target = subTopics.find(
-        (subTopic) => subTopic.id === input.subTopicId
-      );
-      if (!target) {
-        return { ok: false, error: 'Sub-topic not found.' };
-      }
+    }) =>
+      run(
+        `subtopic:${input.subTopicId}`,
+        'Failed to update sub-topic.',
+        async (name) => {
+          if (!isModeratorRole(currentUser.role)) {
+            throw new CommandError(
+              'Only moderators, admins, Super Admins and SysOp can manage sub-topics.'
+            );
+          }
+          validateText('Sub-topic', input.title, input.description);
+          const allowedAddresses = normalizeAddressList(input.allowedAddresses);
+          validateAccess(input.access, allowedAddresses);
 
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
+          return changeStructure(name, ({ topics, subTopics }) => {
+            const target = subTopics.find(
+              (item) => item.id === input.subTopicId
+            );
+            if (!target) {
+              throw new CommandError('Sub-topic not found.');
+            }
+            const topicId = input.topicId?.trim() || target.topicId;
+            if (!topics.some((topic) => topic.id === topicId)) {
+              throw new CommandError('Target main topic not found.');
+            }
 
-      if (!isModeratorRole(currentUser.role)) {
-        return {
-          ok: false,
-          error:
-            'Only moderators, admins, Super Admins and SysOp can manage sub-topics.',
-        };
-      }
+            const isStatusChanged = input.status !== target.status;
+            const now = new Date().toISOString();
+            const next: SubTopic = {
+              ...target,
+              topicId,
+              title: input.title.trim(),
+              description: input.description.trim(),
+              visibility: input.visibility,
+              isPinned: input.isPinned,
+              pinnedAt: input.isPinned ? (target.pinnedAt ?? now) : null,
+              isSolved: input.isSolved,
+              solvedAt: input.isSolved ? (target.solvedAt ?? now) : null,
+              solvedByUserId: input.isSolved
+                ? (target.solvedByUserId ?? name)
+                : null,
+              isPoll: input.isPoll ?? target.isPoll,
+              access: input.access,
+              allowedAddresses,
+            };
+            if (
+              currentUser.role === 'Moderator' &&
+              JSON.stringify(next) !== JSON.stringify(target)
+            ) {
+              throw new CommandError(
+                'Moderators can only lock or unlock sub-topics. Ask an admin for other changes.'
+              );
+            }
 
-      const normalizedAllowedAddresses = normalizeAddressList(
-        input.allowedAddresses
-      );
-      const sameAllowedAddresses =
-        normalizedAllowedAddresses.length === target.allowedAddresses.length &&
-        normalizedAllowedAddresses.every(
-          (address, index) => address === target.allowedAddresses[index]
-        );
-      const nextTopicId = input.topicId?.trim() || target.topicId;
-      const isStatusChanged = input.status !== target.status;
-      const isVisibilityChanged = input.visibility !== target.visibility;
-      const isPinnedChanged = input.isPinned !== target.isPinned;
-      const isSolvedChanged = input.isSolved !== target.isSolved;
-      const isPollChanged = (input.isPoll ?? target.isPoll) !== target.isPoll;
-      const isTitleChanged = input.title.trim() !== target.title;
-      const isDescriptionChanged =
-        input.description.trim() !== target.description;
-      const isTopicChanged = nextTopicId !== target.topicId;
-      const isAccessChanged = input.access !== target.access;
-      const hasConfigurationChanges =
-        isTitleChanged ||
-        isDescriptionChanged ||
-        isVisibilityChanged ||
-        isPinnedChanged ||
-        isSolvedChanged ||
-        isPollChanged ||
-        isTopicChanged ||
-        isAccessChanged ||
-        !sameAllowedAddresses;
+            const actions = [
+              isStatusChanged &&
+                (input.status === 'locked' ? 'lock' : 'unlock'),
+              input.visibility !== target.visibility &&
+                (input.visibility === 'hidden' ? 'hide' : 'show'),
+              input.isPinned !== target.isPinned &&
+                (input.isPinned ? 'pin' : 'unpin'),
+              input.isSolved !== target.isSolved &&
+                (input.isSolved ? 'mark-solved' : 'clear-solved'),
+            ].filter(Boolean);
 
-      if (currentUser.role === 'Moderator') {
-        const onlyStatusChange = isStatusChanged && !hasConfigurationChanges;
-        if (!onlyStatusChange) {
-          return {
-            ok: false,
-            error:
-              'Moderators can only lock or unlock sub-topics. Ask an admin for other changes.',
-          };
+            return {
+              subTopics: [
+                {
+                  ...next,
+                  status: input.status,
+                  ...(actions.length > 0
+                    ? {
+                        lastModerationAction: actions.join(','),
+                        lastModerationReason:
+                          input.moderationReason?.trim() || null,
+                        lastModeratedByUserId: name,
+                        lastModeratedAt: now,
+                      }
+                    : {}),
+                },
+              ],
+            };
+          });
         }
-      }
-
-      const moderationActions: string[] = [];
-      if (isStatusChanged) {
-        moderationActions.push(input.status === 'locked' ? 'lock' : 'unlock');
-      }
-      if (isVisibilityChanged) {
-        moderationActions.push(input.visibility === 'hidden' ? 'hide' : 'show');
-      }
-      if (isPinnedChanged) {
-        moderationActions.push(input.isPinned ? 'pin' : 'unpin');
-      }
-      if (isSolvedChanged) {
-        moderationActions.push(input.isSolved ? 'mark-solved' : 'clear-solved');
-      }
-      const moderationReason = input.moderationReason?.trim() ?? '';
-      const hasModerationAction = moderationActions.length > 0;
-
-      const title = input.title.trim();
-      const description = input.description.trim();
-      if (!title || !description) {
-        return {
-          ok: false,
-          error: 'Sub-topic title and description are required.',
-        };
-      }
-
-      if (description.length > TOPIC_DESCRIPTION_MAX_LENGTH) {
-        return {
-          ok: false,
-          error: `Sub-topic description must be ${TOPIC_DESCRIPTION_MAX_LENGTH} characters or less.`,
-        };
-      }
-
-      if (!topics.some((topic) => topic.id === nextTopicId)) {
-        return { ok: false, error: 'Target main topic not found.' };
-      }
-
-      const allowedAddresses = normalizedAllowedAddresses;
-      if (input.access === 'custom' && allowedAddresses.length === 0) {
-        return {
-          ok: false,
-          error: 'Add at least one wallet address for custom sub-topic access.',
-        };
-      }
-
-      const updatedSubTopic: SubTopic = {
-        ...target,
-        topicId: nextTopicId,
-        title,
-        description,
-        status: input.status,
-        visibility: input.visibility,
-        isPinned: input.isPinned,
-        pinnedAt: input.isPinned
-          ? (target.pinnedAt ?? new Date().toISOString())
-          : null,
-        isSolved: input.isSolved,
-        solvedAt: input.isSolved
-          ? (target.solvedAt ?? new Date().toISOString())
-          : null,
-        solvedByUserId: input.isSolved
-          ? (target.solvedByUserId ?? currentUser.id)
-          : null,
-        isPoll: input.isPoll ?? target.isPoll,
-        access: input.access,
-        allowedAddresses,
-        lastModerationAction: hasModerationAction
-          ? moderationActions.join(',')
-          : (target.lastModerationAction ?? null),
-        lastModerationReason: hasModerationAction
-          ? moderationReason || null
-          : (target.lastModerationReason ?? null),
-        lastModeratedByUserId: hasModerationAction
-          ? currentUser.id
-          : (target.lastModeratedByUserId ?? null),
-        lastModeratedAt: hasModerationAction
-          ? new Date().toISOString()
-          : (target.lastModeratedAt ?? null),
-      };
-
-      try {
-        const nextSubTopics = subTopics.map((subTopic) =>
-          subTopic.id === target.id ? updatedSubTopic : subTopic
-        );
-        const subTopicResource = forumQdnService.buildSubTopicPublishResource(
-          updatedSubTopic,
-          currentUser.username
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          topics,
-          nextSubTopics
-        );
-        await publishMultipleQortalResources([
-          subTopicResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        setSubTopics((current) =>
-          current.map((subTopic) =>
-            subTopic.id === target.id ? updatedSubTopic : subTopic
-          )
-        );
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to update sub-topic.',
-        };
-      }
-    },
-    [
-      currentUser.id,
-      currentUser.role,
-      currentUser.username,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setTopicDirectoryIndex,
-      setSubTopics,
-      subTopics,
-      topics,
-    ]
+      ),
+    [changeStructure, currentUser.role, run]
   );
 
   const toggleSubTopicSolved = useCallback(
-    async (input: {
-      subTopicId: string;
-      reason?: string | null;
-    }): Promise<ForumMutationResult> => {
-      const target = subTopics.find(
-        (subTopic) => subTopic.id === input.subTopicId
-      );
-      if (!target) {
-        return { ok: false, error: 'Sub-topic not found.' };
-      }
+    (input: { subTopicId: string; reason?: string | null }) =>
+      run(
+        `subtopic:${input.subTopicId}`,
+        'Failed to update solved state.',
+        async (name) => {
+          if (!isModeratorRole(currentUser.role)) {
+            throw new CommandError(
+              'Only moderators, admins, Super Admins and SysOp can change solved state.'
+            );
+          }
+          return changeStructure(name, ({ subTopics }) => {
+            const target = subTopics.find(
+              (item) => item.id === input.subTopicId
+            );
+            if (!target) {
+              throw new CommandError('Sub-topic not found.');
+            }
+            const now = new Date().toISOString();
+            return {
+              subTopics: [
+                {
+                  ...target,
+                  isSolved: !target.isSolved,
+                  solvedAt: target.isSolved ? null : now,
+                  solvedByUserId: target.isSolved ? null : name,
+                  lastModerationAction: target.isSolved
+                    ? 'clear-solved'
+                    : 'mark-solved',
+                  lastModerationReason: input.reason?.trim() || null,
+                  lastModeratedByUserId: name,
+                  lastModeratedAt: now,
+                },
+              ],
+            };
+          });
+        }
+      ),
+    [changeStructure, currentUser.role, run]
+  );
 
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
+  /** Only lists published by the SysOp are read, so only the SysOp may change them. */
+  const changeRoles = useCallback(
+    (
+      address: string,
+      change: (registry: ForumRoleRegistry) => ForumRoleRegistry
+    ) =>
+      run('roles', 'Failed to update forum role registry.', async (name) => {
+        if (currentUser.role !== 'SysOp') {
+          throw new CommandError('Only the SysOp can manage forum roles.');
+        }
+        if (!address) {
+          throw new CommandError('Wallet address is required.');
+        }
+        if (address === authority.registry.primarySysOpAddress) {
+          throw new CommandError('The primary SysOp role cannot be changed.');
+        }
 
-      if (!isModeratorRole(currentUser.role)) {
-        return {
-          ok: false,
-          error:
-            'Only moderators, admins, Super Admins and SysOp can change solved state.',
-        };
-      }
-
-      const reason = input.reason?.trim() ?? '';
-
-      const updatedSubTopic: SubTopic = {
-        ...target,
-        isSolved: !target.isSolved,
-        solvedAt: target.isSolved ? null : new Date().toISOString(),
-        solvedByUserId: target.isSolved ? null : currentUser.id,
-        lastModerationAction: target.isSolved ? 'clear-solved' : 'mark-solved',
-        lastModerationReason: reason || null,
-        lastModeratedByUserId: currentUser.id,
-        lastModeratedAt: new Date().toISOString(),
-      };
-
-      try {
-        const nextSubTopics = subTopics.map((subTopic) =>
-          subTopic.id === target.id ? updatedSubTopic : subTopic
+        const latest = await reloadAuthority();
+        if (!latest.isCurrent) {
+          throw new CommandError(
+            'The current role list could not be read, so it was not changed. Try again in a moment.'
+          );
+        }
+        const without = (list: string[]) =>
+          list.filter((entry) => entry !== address);
+        await forumRolesService.publishRoleRegistry(
+          change({
+            ...latest.registry,
+            sysOps: without(latest.registry.sysOps),
+            admins: without(latest.registry.admins),
+            moderators: without(latest.registry.moderators),
+          }),
+          name
         );
-        const subTopicResource = forumQdnService.buildSubTopicPublishResource(
-          updatedSubTopic,
-          currentUser.username
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          topics,
-          nextSubTopics
-        );
-        await publishMultipleQortalResources([
-          subTopicResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        setSubTopics((current) =>
-          current.map((subTopic) =>
-            subTopic.id === target.id ? updatedSubTopic : subTopic
-          )
-        );
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
+        const updated = await reloadAuthority();
+        await reloadStructure(updated.rolesByName).catch(() => undefined);
         return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to update solved state.',
-        };
-      }
-    },
+      }),
     [
-      currentUser.id,
+      authority.registry.primarySysOpAddress,
       currentUser.role,
-      currentUser.username,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      setSubTopics,
-      setTopicDirectoryIndex,
-      subTopics,
-      topics,
+      reloadAuthority,
+      reloadStructure,
+      run,
     ]
   );
 
   const upsertRoleAssignment = useCallback(
-    async (input: {
+    (input: {
       address: string;
       role: 'SuperAdmin' | 'Admin' | 'Moderator';
-    }): Promise<ForumMutationResult> => {
+    }) => {
       const address = input.address.trim();
-
-      if (!address) {
-        return { ok: false, error: 'Wallet address is required.' };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      const isPrimarySysOp =
-        isSysOpRole(currentUser.role) &&
-        authenticatedAddress === roleRegistry.primarySysOpAddress;
-      const isSuperAdmin = currentUser.role === 'SuperAdmin';
-      const isAdmin = currentUser.role === 'Admin';
-
-      if (!isPrimarySysOp && !isSuperAdmin && !isAdmin) {
-        return {
-          ok: false,
-          error: 'Only SysOp, Super Admin or Admin can manage forum roles.',
-        };
-      }
-
-      if (address === roleRegistry.primarySysOpAddress) {
-        return {
-          ok: false,
-          error: 'The primary SysOp address is fixed and cannot be reassigned.',
-        };
-      }
-
-      if (isAdmin && input.role !== 'Moderator') {
-        return {
-          ok: false,
-          error: 'Admins can only assign Moderator role.',
-        };
-      }
-
-      if (isSuperAdmin && input.role === 'SuperAdmin') {
-        return {
-          ok: false,
-          error: 'Only SysOp can assign Super Admin role.',
-        };
-      }
-
-      const nextRegistry: ForumRoleRegistry = {
-        ...roleRegistry,
-        sysOps:
-          input.role === 'SuperAdmin'
-            ? normalizeAddressList([...roleRegistry.sysOps, address])
-            : roleRegistry.sysOps.filter((entry) => entry !== address),
-        admins:
-          input.role === 'Admin'
-            ? normalizeAddressList([...roleRegistry.admins, address])
-            : roleRegistry.admins.filter((entry) => entry !== address),
-        moderators:
-          input.role === 'Moderator'
-            ? normalizeAddressList([...roleRegistry.moderators, address])
-            : roleRegistry.moderators.filter((entry) => entry !== address),
-        updatedAt: Date.now(),
-      };
-
-      try {
-        const published = await forumRolesService.publishRoleRegistry(
-          nextRegistry,
-          currentUser.username
-        );
-        setRoleRegistry(published);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to update forum role registry.',
-        };
-      }
+      const list = {
+        SuperAdmin: 'sysOps',
+        Admin: 'admins',
+        Moderator: 'moderators',
+      } as const;
+      return changeRoles(address, (registry) => ({
+        ...registry,
+        [list[input.role]]: [...registry[list[input.role]], address],
+      }));
     },
-    [
-      authenticatedAddress,
-      currentUser.role,
-      currentUser.username,
-      isAuthenticated,
-      roleRegistry,
-      setRoleRegistry,
-    ]
+    [changeRoles]
   );
 
   const removeRoleAssignment = useCallback(
-    async (address: string): Promise<ForumMutationResult> => {
-      const normalizedAddress = address.trim();
+    (address: string) => changeRoles(address.trim(), (registry) => registry),
+    [changeRoles]
+  );
 
-      if (!normalizedAddress) {
-        return { ok: false, error: 'Wallet address is required.' };
+  const findOpenSubTopic = useCallback(
+    (structure: ForumStructure, subTopicId: string) => {
+      const target = structure.subTopics.find((item) => item.id === subTopicId);
+      if (!target) {
+        throw new CommandError('Sub-topic not found.');
       }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      const isPrimarySysOp =
-        isSysOpRole(currentUser.role) &&
-        authenticatedAddress === roleRegistry.primarySysOpAddress;
-      const isSuperAdmin = currentUser.role === 'SuperAdmin';
-      const isAdmin = currentUser.role === 'Admin';
-
-      if (!isPrimarySysOp && !isSuperAdmin && !isAdmin) {
-        return {
-          ok: false,
-          error: 'Only SysOp, Super Admin or Admin can manage forum roles.',
-        };
-      }
-
-      if (normalizedAddress === roleRegistry.primarySysOpAddress) {
-        return {
-          ok: false,
-          error: 'The primary SysOp role cannot be removed.',
-        };
-      }
-
-      const isTargetSuperAdmin =
-        roleRegistry.sysOps.includes(normalizedAddress);
-      const isTargetAdmin = roleRegistry.admins.includes(normalizedAddress);
-      const isTargetModerator =
-        roleRegistry.moderators.includes(normalizedAddress);
-
-      if (isAdmin && !isTargetModerator) {
-        return {
-          ok: false,
-          error: 'Admins can only remove Moderator role.',
-        };
-      }
-
       if (
-        isSuperAdmin &&
-        !isTargetSuperAdmin &&
-        !isTargetAdmin &&
-        !isTargetModerator
+        target.visibility === 'hidden' &&
+        !isModeratorRole(currentUser.role)
       ) {
-        return {
-          ok: false,
-          error:
-            'Super Admin can only remove Super Admin, Admin or Moderator roles.',
-        };
+        throw new CommandError('This sub-topic is hidden.');
       }
-
-      if (isSuperAdmin && isTargetSuperAdmin) {
-        return {
-          ok: false,
-          error: 'Only SysOp can remove Super Admin role.',
-        };
+      if (!canAccessSubTopic(target, currentUser, authenticatedAddress)) {
+        throw new CommandError('You do not have access to this sub-topic.');
       }
-
-      const nextRegistry: ForumRoleRegistry = {
-        ...roleRegistry,
-        sysOps: roleRegistry.sysOps.filter(
-          (entry) => entry !== normalizedAddress
-        ),
-        admins: roleRegistry.admins.filter(
-          (entry) => entry !== normalizedAddress
-        ),
-        moderators: roleRegistry.moderators.filter(
-          (entry) => entry !== normalizedAddress
-        ),
-        updatedAt: Date.now(),
-      };
-
-      try {
-        const published = await forumRolesService.publishRoleRegistry(
-          nextRegistry,
-          currentUser.username
-        );
-        setRoleRegistry(published);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to update forum role registry.',
-        };
-      }
+      return target;
     },
-    [
-      authenticatedAddress,
-      currentUser.role,
-      currentUser.username,
-      isAuthenticated,
-      roleRegistry,
-      setRoleRegistry,
-    ]
+    [authenticatedAddress, currentUser]
   );
 
   const createPost = useCallback(
-    async (input: {
+    (input: {
       subTopicId: string;
       content: string;
       parentPostId?: string | null;
       attachments?: PostAttachment[];
       poll?: ForumPollDraft | null;
-    }): Promise<ForumMutationResult> => {
-      const content = input.content.trim();
-      const attachments = input.attachments ?? [];
-      let normalizedPoll: ReturnType<typeof normalizePollDraft>;
-      try {
-        normalizedPoll = normalizePollDraft(input.poll ?? null);
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Poll configuration is invalid.',
-        };
-      }
-
-      if (!content && attachments.length === 0 && !normalizedPoll) {
-        return {
-          ok: false,
-          error: 'Post content, attachment or poll is required.',
-        };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!subTopics.some((subTopic) => subTopic.id === input.subTopicId)) {
-        return { ok: false, error: 'Sub-topic not found.' };
-      }
-
-      const targetSubTopic = subTopics.find(
-        (subTopic) => subTopic.id === input.subTopicId
-      );
-      if (!targetSubTopic) {
-        return { ok: false, error: 'Sub-topic not found.' };
-      }
-
-      if (targetSubTopic.status === 'locked') {
-        return { ok: false, error: 'This sub-topic is locked.' };
-      }
-
-      if (
-        targetSubTopic.visibility === 'hidden' &&
-        !isModeratorRole(currentUser.role)
-      ) {
-        return { ok: false, error: 'This sub-topic is hidden.' };
-      }
-
-      if (
-        !canAccessSubTopic(targetSubTopic, currentUser, authenticatedAddress)
-      ) {
-        return {
-          ok: false,
-          error: 'You do not have access to post in this sub-topic.',
-        };
-      }
-
-      if (input.parentPostId) {
-        const parentPost = posts.find((post) => post.id === input.parentPostId);
-        if (!parentPost || parentPost.subTopicId !== input.subTopicId) {
-          return {
-            ok: false,
-            error: 'The reply target post was not found in this thread.',
-          };
+    }) =>
+      run('create-post', 'Failed to publish post.', async (name) => {
+        const content = input.content.trim();
+        const attachments = input.attachments ?? [];
+        const draft = normalizePollDraft(input.poll ?? null);
+        if (!content && attachments.length === 0 && !draft) {
+          throw new CommandError(
+            'Post content, attachment or poll is required.'
+          );
         }
-      }
 
-      if (input.poll && !targetSubTopic.isPoll) {
-        return {
-          ok: false,
-          error: 'Polls can only be added inside Poll / Voting topics.',
-        };
-      }
+        const subTopic = findOpenSubTopic(
+          await reloadStructure(rolesByName),
+          input.subTopicId
+        );
+        if (subTopic.status === 'locked') {
+          throw new CommandError('This sub-topic is locked.');
+        }
+        if (draft && !subTopic.isPoll) {
+          throw new CommandError(
+            'Polls can only be added inside Poll / Voting topics.'
+          );
+        }
 
-      const createdAt = new Date().toISOString();
-      const poll: PostPoll | null = normalizedPoll
-        ? {
-            id: generateForumEntityId('poll', currentUser.username),
-            question: normalizedPoll.question,
-            description: normalizedPoll.description,
-            mode: normalizedPoll.mode,
-            options: normalizedPoll.options.map((label) => ({
-              id: generateForumEntityId('option', currentUser.username),
+        return changeThread(name, subTopic.id, (thread) => {
+          if (
+            input.parentPostId &&
+            !thread.posts.some((post) => post.id === input.parentPostId)
+          ) {
+            throw new CommandError('The post you are replying to was removed.');
+          }
+
+          const createdAt = new Date().toISOString();
+          const poll: PostPoll | null = draft && {
+            id: generateForumEntityId('poll', name),
+            question: draft.question,
+            description: draft.description,
+            mode: draft.mode,
+            options: draft.options.map((label) => ({
+              id: generateForumEntityId('option', name),
               label,
             })),
             votes: [],
-            closesAt: normalizedPoll.closesAt,
+            closesAt: draft.closesAt,
             closedAt: null,
             closedByUserId: null,
-          }
-        : null;
-      const newPost: Post = {
-        id: generateForumEntityId('post', currentUser.username),
-        subTopicId: input.subTopicId,
-        authorUserId: currentUser.id,
-        parentPostId: input.parentPostId ?? null,
-        content,
-        attachments,
-        poll,
-        createdAt,
-        updatedAt: createdAt,
-        isPinned: false,
-        pinnedAt: null,
-        pinnedByUserId: null,
-        likes: 0,
-        tips: 0,
-        likedByAddresses: [],
-      };
-
-      try {
-        const nextPosts = [...posts, newPost];
-        const nextSubTopics = subTopics.map((subTopic) =>
-          subTopic.id === input.subTopicId
-            ? {
-                ...subTopic,
-                lastPostAt: createdAt,
-                lastPostAuthorUserId: currentUser.id,
-              }
-            : subTopic
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          newPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          input.subTopicId,
-          nextPosts
-        );
-        const threadPostsForSubTopic = nextPosts.filter(
-          (post) => post.subTopicId === input.subTopicId
-        );
-        const topicDirectoryResource = buildTopicDirectoryIndexResource(
-          topics,
-          nextSubTopics
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-          topicDirectoryResource.resource,
-        ]);
-
-        recordRecentPostMutation(newPost);
-        threadPostCache.write(input.subTopicId, threadPostsForSubTopic);
-        writeThreadIndexCache(input.subTopicId, threadIndexResource.snapshot);
-
-        setPosts((current) => {
-          const next = [...current, newPost];
-          threadPostCache.write(input.subTopicId, threadPostsForSubTopic);
-          return next;
+          };
+          return {
+            post: {
+              id: generateForumEntityId('post', name),
+              subTopicId: subTopic.id,
+              authorUserId: name,
+              parentPostId: input.parentPostId ?? null,
+              content,
+              attachments,
+              poll,
+              createdAt,
+              updatedAt: createdAt,
+              isPinned: false,
+              pinnedAt: null,
+              pinnedByUserId: null,
+              likes: 0,
+              tips: 0,
+              likedByAddresses: [],
+            },
+          };
         });
-        setSubTopics((current) =>
-          current.map((subTopic) =>
-            subTopic.id === input.subTopicId
-              ? { ...subTopic, lastPostAt: createdAt }
-              : subTopic
-          )
-        );
-        setUsers((current) => ensureCurrentUserPresent(current, currentUser));
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [input.subTopicId]: threadIndexResource.snapshot,
-        }));
-        setTopicDirectoryIndex(topicDirectoryResource.snapshot);
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to publish post.',
-        };
-      }
-    },
-    [
-      currentUser,
-      authenticatedAddress,
-      buildThreadIndexResource,
-      buildTopicDirectoryIndexResource,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setSubTopics,
-      setThreadSearchIndexes,
-      setTopicDirectoryIndex,
-      setUsers,
-      subTopics,
-      topics,
-    ]
+      }),
+    [changeThread, findOpenSubTopic, reloadStructure, rolesByName, run]
   );
 
   const updatePost = useCallback(
-    async (input: {
+    (input: {
       postId: string;
       content: string;
       attachments?: PostAttachment[];
-    }): Promise<ForumMutationResult> => {
-      const content = input.content.trim();
-      const attachments = input.attachments ?? [];
-      if (!content && attachments.length === 0) {
-        return { ok: false, error: 'Post content or attachment is required.' };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      const target = posts.find((post) => post.id === input.postId);
-      if (!target) {
-        return { ok: false, error: 'Post not found.' };
-      }
-
-      if (target.authorUserId !== currentUser.id) {
-        return { ok: false, error: 'Only owner can edit this post.' };
-      }
-
-      const updatedAt = new Date().toISOString();
-      const updatedPost: Post = {
-        ...target,
-        content,
-        attachments,
-        updatedAt,
-        editedAt: updatedAt,
-      };
-
-      try {
-        const nextPosts = posts.map((post) =>
-          post.id === input.postId ? updatedPost : post
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          updatedPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          updatedPost.subTopicId,
-          nextPosts
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-        ]);
-
-        recordRecentPostMutation(updatedPost);
-        writeThreadIndexCache(
-          updatedPost.subTopicId,
-          threadIndexResource.snapshot
-        );
-        setPosts((current) => {
-          const next = current.map((post) =>
-            post.id === input.postId ? updatedPost : post
-          );
-          threadPostCache.write(
-            updatedPost.subTopicId,
-            next.filter((post) => post.subTopicId === updatedPost.subTopicId)
-          );
-          return next;
-        });
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [updatedPost.subTopicId]: threadIndexResource.snapshot,
-        }));
-        return { ok: true };
-      } catch (error) {
+    }) =>
+      changePost(input.postId, 'Failed to update post.', (target, name) => {
+        const content = input.content.trim();
+        const attachments = input.attachments ?? [];
+        if (!content && attachments.length === 0) {
+          throw new CommandError('Post content or attachment is required.');
+        }
+        if (!isSameText(target.authorUserId, name)) {
+          throw new CommandError('Only owner can edit this post.');
+        }
+        const updatedAt = new Date().toISOString();
         return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to update post.',
+          post: {
+            ...target,
+            content,
+            attachments,
+            updatedAt,
+            editedAt: updatedAt,
+          },
         };
-      }
-    },
-    [
-      currentUser,
-      buildThreadIndexResource,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setThreadSearchIndexes,
-    ]
+      }),
+    [changePost]
   );
 
   const togglePostPin = useCallback(
-    async (postId: string): Promise<ForumMutationResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isModeratorRole(currentUser.role)) {
-        return { ok: false, error: 'Only moderators can pin posts.' };
-      }
-
-      const target = posts.find((post) => post.id === postId);
-      if (!target) {
-        return { ok: false, error: 'Post not found.' };
-      }
-
-      const isPinned = target.isPinned === true;
-      const updatedAt = new Date().toISOString();
-      const updatedPost: Post = {
-        ...target,
-        updatedAt,
-        isPinned: !isPinned,
-        pinnedAt: isPinned ? null : updatedAt,
-        pinnedByUserId: isPinned ? null : currentUser.id,
-      };
-
-      try {
-        const nextPosts = posts.map((post) =>
-          post.id === postId ? updatedPost : post
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          updatedPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          updatedPost.subTopicId,
-          nextPosts
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-        ]);
-
-        recordRecentPostMutation(updatedPost);
-        writeThreadIndexCache(
-          updatedPost.subTopicId,
-          threadIndexResource.snapshot
-        );
-        setPosts((current) => {
-          const next = current.map((post) =>
-            post.id === postId ? updatedPost : post
-          );
-          threadPostCache.write(
-            updatedPost.subTopicId,
-            next.filter((post) => post.subTopicId === updatedPost.subTopicId)
-          );
-          return next;
-        });
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [updatedPost.subTopicId]: threadIndexResource.snapshot,
-        }));
-        return { ok: true };
-      } catch (error) {
+    (postId: string) =>
+      changePost(postId, 'Failed to update pin.', (target, name) => {
+        if (!isModeratorRole(currentUser.role)) {
+          throw new CommandError('Only moderators can pin posts.');
+        }
+        const updatedAt = new Date().toISOString();
+        const isPinned = !target.isPinned;
         return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to update pin.',
+          post: {
+            ...target,
+            updatedAt,
+            isPinned,
+            pinnedAt: isPinned ? updatedAt : null,
+            pinnedByUserId: isPinned ? name : null,
+          },
         };
-      }
-    },
-    [
-      buildThreadIndexResource,
-      currentUser,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setThreadSearchIndexes,
-    ]
+      }),
+    [changePost, currentUser.role]
   );
 
   const voteOnPoll = useCallback(
-    async (input: {
-      postId: string;
-      optionIds: string[];
-    }): Promise<ForumMutationResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
+    async (input: { postId: string; optionIds: string[] }) =>
+      changePost(input.postId, 'Failed to submit vote.', (target, name) => {
+        const { poll } = target;
+        if (!poll) {
+          throw new CommandError('Poll not found.');
+        }
+        if (isPollClosed(poll)) {
+          throw new CommandError('This poll is closed.');
+        }
+        const optionIds = [...new Set(input.optionIds)].filter((id) =>
+          poll.options.some((option) => option.id === id)
+        );
+        if (optionIds.length === 0) {
+          throw new CommandError('Choose at least one poll option.');
+        }
+        if (poll.mode === 'single' && optionIds.length > 1) {
+          throw new CommandError('This poll allows one answer only.');
+        }
 
-      const target = posts.find((post) => post.id === input.postId);
-      if (!target?.poll) {
-        return { ok: false, error: 'Poll not found.' };
-      }
-
-      const targetSubTopic = subTopics.find(
-        (subTopic) => subTopic.id === target.subTopicId
-      );
-      if (!targetSubTopic) {
-        return { ok: false, error: 'Sub-topic not found.' };
-      }
-
-      if (
-        targetSubTopic.visibility === 'hidden' &&
-        !isModeratorRole(currentUser.role)
-      ) {
-        return { ok: false, error: 'This sub-topic is hidden.' };
-      }
-
-      if (
-        !canAccessSubTopic(targetSubTopic, currentUser, authenticatedAddress)
-      ) {
+        const voterId = authenticatedAddress ?? name;
+        const votedAt = new Date().toISOString();
         return {
-          ok: false,
-          error: 'You do not have access to vote in this sub-topic.',
-        };
-      }
-
-      const voterId = authenticatedAddress ?? currentUser.id;
-      if (!voterId) {
-        return { ok: false, error: 'Unable to identify voter.' };
-      }
-
-      const validOptionIds = new Set(
-        target.poll.options.map((option) => option.id)
-      );
-      const selectedOptionIds = [...new Set(input.optionIds)].filter(
-        (optionId) => validOptionIds.has(optionId)
-      );
-
-      if (selectedOptionIds.length === 0) {
-        return { ok: false, error: 'Choose at least one poll option.' };
-      }
-
-      if (target.poll.mode === 'single' && selectedOptionIds.length > 1) {
-        return { ok: false, error: 'This poll allows one answer only.' };
-      }
-
-      if (isPollClosed(target.poll)) {
-        return { ok: false, error: 'This poll is closed.' };
-      }
-
-      const votedAt = new Date().toISOString();
-      const updatedPost: Post = {
-        ...target,
-        updatedAt: votedAt,
-        poll: {
-          ...target.poll,
-          votes: [
-            ...target.poll.votes.filter((vote) => vote.voterId !== voterId),
-            {
-              voterId,
-              optionIds: selectedOptionIds,
-              votedAt,
+          post: {
+            ...target,
+            updatedAt: votedAt,
+            poll: {
+              ...poll,
+              votes: [
+                ...poll.votes.filter((vote) => vote.voterId !== voterId),
+                { voterId, optionIds, votedAt },
+              ],
             },
-          ],
-        },
-      };
-
-      try {
-        const nextPosts = posts.map((post) =>
-          post.id === input.postId ? updatedPost : post
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          updatedPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          updatedPost.subTopicId,
-          nextPosts
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-        ]);
-
-        recordRecentPostMutation(updatedPost);
-        setPosts((current) => {
-          const next = current.map((post) =>
-            post.id === input.postId ? updatedPost : post
-          );
-          threadPostCache.write(
-            updatedPost.subTopicId,
-            next.filter((post) => post.subTopicId === updatedPost.subTopicId)
-          );
-          return next;
-        });
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [updatedPost.subTopicId]: threadIndexResource.snapshot,
-        }));
-        writeThreadIndexCache(
-          updatedPost.subTopicId,
-          threadIndexResource.snapshot
-        );
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to submit vote.',
+          },
         };
-      }
-    },
-    [
-      authenticatedAddress,
-      buildThreadIndexResource,
-      currentUser,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setThreadSearchIndexes,
-      subTopics,
-    ]
+      }),
+    [authenticatedAddress, changePost]
   );
 
   const closePoll = useCallback(
-    async (input: { postId: string }): Promise<ForumMutationResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      if (!isModeratorRole(currentUser.role)) {
-        return {
-          ok: false,
-          error:
-            'Only moderators, admins, Super Admins and SysOp can close polls.',
-        };
-      }
-
-      const target = posts.find((post) => post.id === input.postId);
-      if (!target?.poll) {
-        return { ok: false, error: 'Poll not found.' };
-      }
-
-      if (target.poll.closedAt) {
-        return { ok: false, error: 'This poll is already closed.' };
-      }
-
-      const closedAt = new Date().toISOString();
-      const updatedPost: Post = {
-        ...target,
-        updatedAt: closedAt,
-        poll: {
-          ...target.poll,
-          closedAt,
-          closedByUserId: currentUser.id,
-        },
-      };
-
-      try {
-        const nextPosts = posts.map((post) =>
-          post.id === input.postId ? updatedPost : post
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          updatedPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          updatedPost.subTopicId,
-          nextPosts
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-        ]);
-
-        recordRecentPostMutation(updatedPost);
-        setPosts((current) => {
-          const next = current.map((post) =>
-            post.id === input.postId ? updatedPost : post
+    (input: { postId: string }) =>
+      changePost(input.postId, 'Failed to close poll.', (target, name) => {
+        if (!isModeratorRole(currentUser.role)) {
+          throw new CommandError(
+            'Only moderators, admins, Super Admins and SysOp can close polls.'
           );
-          threadPostCache.write(
-            updatedPost.subTopicId,
-            next.filter((post) => post.subTopicId === updatedPost.subTopicId)
-          );
-          return next;
-        });
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [updatedPost.subTopicId]: threadIndexResource.snapshot,
-        }));
-        writeThreadIndexCache(
-          updatedPost.subTopicId,
-          threadIndexResource.snapshot
-        );
-        return { ok: true };
-      } catch (error) {
+        }
+        if (!target.poll) {
+          throw new CommandError('Poll not found.');
+        }
+        if (target.poll.closedAt) {
+          throw new CommandError('This poll is already closed.');
+        }
+        const closedAt = new Date().toISOString();
         return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to close poll.',
+          post: {
+            ...target,
+            updatedAt: closedAt,
+            poll: { ...target.poll, closedAt, closedByUserId: name },
+          },
         };
-      }
-    },
-    [
-      buildThreadIndexResource,
-      currentUser.id,
-      currentUser.role,
-      currentUser.username,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setThreadSearchIndexes,
-    ]
+      }),
+    [changePost, currentUser.role]
   );
 
   const deletePost = useCallback(
-    async (input: {
-      postId: string;
-      reason?: string | null;
-    }): Promise<ForumMutationResult> => {
-      const target = posts.find((post) => post.id === input.postId);
-      if (!target) {
-        return { ok: false, error: 'Post not found.' };
-      }
-
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      const canDeleteAsStaff = isAdminRole(currentUser.role);
-      if (target.authorUserId !== currentUser.id && !canDeleteAsStaff) {
-        return {
-          ok: false,
-          error:
-            'Only owner, admin, Super Admin or SysOp can delete this post.',
-        };
-      }
-
-      try {
-        await forumQdnService.deletePost(target, currentUser.username);
-        const nextPosts = posts.filter((post) => post.id !== input.postId);
-        setPosts((current) => {
-          const next = current.filter((post) => post.id !== input.postId);
-          threadPostCache.write(
-            target.subTopicId,
-            next.filter((post) => post.subTopicId === target.subTopicId)
+    (input: { postId: string; reason?: string | null }) =>
+      changePost(input.postId, 'Failed to delete post.', (target, name) => {
+        if (
+          !isSameText(target.authorUserId, name) &&
+          !isAdminRole(currentUser.role)
+        ) {
+          throw new CommandError(
+            'Only owner, admin, Super Admin or SysOp can delete this post.'
           );
-          return next;
-        });
-        await syncThreadSearchIndex(target.subTopicId, nextPosts);
-        return { ok: true };
-      } catch (error) {
+        }
+        // The marker replaces the post, so it must not repeat the content.
         return {
-          ok: false,
-          error:
-            error instanceof Error ? error.message : 'Failed to delete post.',
+          status: 'deleted',
+          post: {
+            ...target,
+            content: '',
+            attachments: [],
+            poll: null,
+            updatedAt: new Date().toISOString(),
+          },
         };
-      }
-    },
-    [currentUser, isAuthenticated, posts, setPosts, syncThreadSearchIndex]
+      }),
+    [changePost, currentUser.role]
   );
 
   const likePost = useCallback(
-    (postId: string) => {
-      if (!isAuthenticated) {
-        return;
-      }
-
-      const actorId = authenticatedAddress?.trim()
-        ? `addr:${authenticatedAddress.trim().toLowerCase()}`
-        : currentUser.id?.trim()
-          ? `user:${currentUser.id.trim().toLowerCase()}`
-          : '';
-      if (!actorId) {
-        return;
-      }
-
-      setPosts((current) => {
-        const next = current.map((post) => {
-          if (post.id !== postId) {
-            return post;
-          }
-
-          if (post.likedByAddresses.includes(actorId)) {
-            return post;
-          }
-
-          return {
-            ...post,
-            updatedAt: new Date().toISOString(),
-            likes: post.likes + 1,
-            likedByAddresses: [...post.likedByAddresses, actorId],
-          };
-        });
-
-        const target = next.find((post) => post.id === postId);
-        const original = current.find((post) => post.id === postId);
-        if (
-          target &&
-          original &&
-          (target.likes !== original.likes ||
-            target.likedByAddresses.length !== original.likedByAddresses.length)
-        ) {
-          threadPostCache.write(
-            target.subTopicId,
-            next.filter((post) => post.subTopicId === target.subTopicId)
-          );
-          recordRecentPostMutation(target);
-          void forumQdnService.publishPost(target, currentUser.username);
-          void syncThreadSearchIndex(target.subTopicId, next);
+    (postId: string) =>
+      changePost(postId, 'Failed to publish like.', (target, name) => {
+        const actorId = authenticatedAddress
+          ? `addr:${authenticatedAddress.toLowerCase()}`
+          : `user:${name.toLowerCase()}`;
+        if (target.likedByAddresses.includes(actorId)) {
+          throw new CommandError('You have already liked this post.');
         }
-
-        return next;
-      });
-    },
-    [
-      authenticatedAddress,
-      currentUser.id,
-      currentUser.username,
-      isAuthenticated,
-      setPosts,
-      syncThreadSearchIndex,
-    ]
+        return {
+          post: {
+            ...target,
+            updatedAt: new Date().toISOString(),
+            likes: target.likes + 1,
+            likedByAddresses: [...target.likedByAddresses, actorId],
+          },
+        };
+      }),
+    [authenticatedAddress, changePost]
   );
 
+  /** Publishes the tip counter. The payment itself has already been made. */
   const tipPost = useCallback(
-    async (postId: string): Promise<ForumMutationResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
-      }
-
-      const target = posts.find((post) => post.id === postId);
-      if (!target) {
-        return { ok: false, error: 'Post not found.' };
-      }
-
-      const updatedPost: Post = {
-        ...target,
-        updatedAt: new Date().toISOString(),
-        tips: target.tips + 1,
-      };
-
-      try {
-        const nextPosts = posts.map((post) =>
-          post.id === postId ? updatedPost : post
-        );
-        const postResource = forumQdnService.buildPostPublishResource(
-          updatedPost,
-          currentUser.username
-        );
-        const threadIndexResource = buildThreadIndexResource(
-          updatedPost.subTopicId,
-          nextPosts
-        );
-        await publishMultipleQortalResources([
-          postResource.resource,
-          threadIndexResource.resource,
-        ]);
-
-        recordRecentPostMutation(updatedPost);
-        setPosts((current) => {
-          const next = current.map((post) =>
-            post.id === postId ? updatedPost : post
-          );
-          threadPostCache.write(
-            updatedPost.subTopicId,
-            next.filter((post) => post.subTopicId === updatedPost.subTopicId)
-          );
-          return next;
-        });
-        setThreadSearchIndexes((current) => ({
-          ...current,
-          [updatedPost.subTopicId]: threadIndexResource.snapshot,
-        }));
-
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to persist tip counter.',
-        };
-      }
-    },
-    [
-      currentUser.username,
-      buildThreadIndexResource,
-      isAuthenticated,
-      posts,
-      setPosts,
-      setThreadSearchIndexes,
-    ]
+    (postId: string) =>
+      changePost(postId, 'Failed to update the tip counter.', (target) => ({
+        post: {
+          ...target,
+          updatedAt: new Date().toISOString(),
+          tips: target.tips + 1,
+        },
+      })),
+    [changePost]
   );
 
   const uploadPostImage = useCallback(
     async (file: File): Promise<ForumUploadImageResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
+      if (!publishingName) {
+        return { ok: false, error: publisherError };
       }
 
       try {
         const reference = await forumQdnService.publishPostImage(
           file,
-          currentUser.username
+          publishingName
         );
         return {
           ok: true,
@@ -2061,13 +1164,13 @@ export const useForumCommands = ({
         };
       }
     },
-    [currentUser.username, isAuthenticated]
+    [publisherError, publishingName]
   );
 
   const uploadPostAttachment = useCallback(
     async (file: File): Promise<ForumUploadAttachmentResult> => {
-      if (!isAuthenticated) {
-        return { ok: false, error: 'Authenticate with Qortal first.' };
+      if (!publishingName) {
+        return { ok: false, error: publisherError };
       }
 
       if (!isAllowedAttachmentFile(file)) {
@@ -2091,13 +1194,13 @@ export const useForumCommands = ({
       try {
         const reference = await forumQdnService.publishPostAttachment(
           file,
-          currentUser.username
+          publishingName
         );
 
         return {
           ok: true,
           attachment: {
-            id: generateForumEntityId('attachment', currentUser.username),
+            id: generateForumEntityId('attachment', publishingName),
             service: reference.service,
             name: reference.name,
             identifier: reference.identifier,
@@ -2116,28 +1219,53 @@ export const useForumCommands = ({
         };
       }
     },
-    [currentUser.username, isAuthenticated]
+    [publisherError, publishingName]
   );
 
-  return {
-    createTopic,
-    reorderTopics,
-    reorderPinnedSubTopics,
-    createSubTopic,
-    updateTopicSettings,
-    updateSubTopicSettings,
-    toggleSubTopicSolved,
-    upsertRoleAssignment,
-    removeRoleAssignment,
-    createPost,
-    updatePost,
-    togglePostPin,
-    voteOnPoll,
-    closePoll,
-    deletePost,
-    likePost,
-    tipPost,
-    uploadPostImage,
-    uploadPostAttachment,
-  };
+  return useMemo(
+    () => ({
+      createTopic,
+      reorderTopics,
+      reorderPinnedSubTopics,
+      createSubTopic,
+      updateTopicSettings,
+      updateSubTopicSettings,
+      toggleSubTopicSolved,
+      upsertRoleAssignment,
+      removeRoleAssignment,
+      createPost,
+      updatePost,
+      togglePostPin,
+      voteOnPoll,
+      closePoll,
+      deletePost,
+      likePost,
+      tipPost,
+      uploadPostImage,
+      uploadPostAttachment,
+    }),
+    [
+      createTopic,
+      reorderTopics,
+      reorderPinnedSubTopics,
+      createSubTopic,
+      updateTopicSettings,
+      updateSubTopicSettings,
+      toggleSubTopicSolved,
+      upsertRoleAssignment,
+      removeRoleAssignment,
+      createPost,
+      updatePost,
+      togglePostPin,
+      voteOnPoll,
+      closePoll,
+      deletePost,
+      likePost,
+      tipPost,
+      uploadPostImage,
+      uploadPostAttachment,
+    ]
+  );
 };
+
+export type ForumCommands = ReturnType<typeof useForumCommands>;

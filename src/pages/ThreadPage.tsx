@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 
+import PublicContentNotice from '../components/common/PublicContentNotice';
 import ShareIcon from '../components/common/ShareIcon';
 import PostComposerModal from '../features/forum/components/PostComposerModal';
 import PostEditModal from '../features/forum/components/PostEditModal';
@@ -19,7 +20,6 @@ import { useThreadDataQuery } from '../features/forum/hooks/useThreadDataQuery';
 import { useForumActions, useForumData } from '../hooks/useForumData';
 import {
   buildThreadPostSearchIndex,
-  createSearchHaystack,
   searchThreadPosts,
   tokenizeSearchQuery,
 } from '../services/forum/forumSearch';
@@ -27,21 +27,19 @@ import {
   canAccessSubTopic,
   resolveAccessLabel,
 } from '../services/forum/forumAccess';
-import { resolveRoleForAddress } from '../services/qdn/forumRolesService';
+import { roleOfName } from '../services/forum/forumRoles';
 import {
   buildQortalShareLink,
   copyToClipboard,
 } from '../services/qortal/share';
-import { resolveNameWalletAddress } from '../services/qortal/walletService';
-import { perfDebugLog, perfDebugTimeStart } from '../services/perf/perfDebug';
-import type { Post, PostAttachment, UserRole } from '../types';
+import { perfDebugLog } from '../services/perf/perfDebug';
+import type { Post, PostAttachment } from '../types';
 
 const THREAD_BATCH_SIZE = 12;
 const THREAD_VIRTUALIZE_THRESHOLD = 30;
 const THREAD_VIRTUAL_ROW_ESTIMATE = 280;
 const THREAD_VIRTUAL_OVERSCAN = 6;
-const AUTHOR_ROLE_INITIAL_BATCH_SIZE = 8;
-const AUTHOR_ROLE_BATCH_SIZE = 6;
+const PENDING_POST_RETRY_DELAYS_MS = [3000, 6000, 12_000, 30_000, 60_000];
 type PostSortMode = 'oldest' | 'newest';
 
 type ThreadPageProps = {
@@ -55,14 +53,14 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
   const {
     users,
     currentUser,
+    activeAuthName,
     authenticatedAddress,
-    roleRegistry,
+    rolesByName,
     topics,
     subTopics,
     posts,
-    threadSearchIndexes,
+    threadStates,
     isAuthenticated,
-    isThreadPostsLoading,
     isAuthReady,
   } = useForumData();
   const {
@@ -96,11 +94,6 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
   const [editAttachments, setEditAttachments] = useState<PostAttachment[]>([]);
   const [postSortMode, setPostSortMode] = useState<PostSortMode>('oldest');
   const [threadSearchQuery, setThreadSearchQuery] = useState('');
-  const [authorRolesByUserId, setAuthorRolesByUserId] = useState<
-    Record<string, UserRole>
-  >({});
-  const [hasInitialThreadLoadCompleted, setHasInitialThreadLoadCompleted] =
-    useState(false);
   const [visibleCount, setVisibleCount] = useState<number>(THREAD_BATCH_SIZE);
   const [virtualScrollTop, setVirtualScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
@@ -110,10 +103,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
   const postListRef = useRef<HTMLElement | null>(null);
   const postListTopRef = useRef(0);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
-  const resolvedAuthorAddressRef = useRef<Map<string, string | null>>(
-    new Map()
-  );
-  const requestedAuthorRolesRef = useRef<Set<string>>(new Set());
+  const pendingRetryRef = useRef(0);
   const deferredSearchQuery = useDeferredValue(threadSearchQuery);
 
   const { subTopic, threadPosts, userMap, resolveAuthorDisplayName } =
@@ -171,22 +161,8 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
   });
 
   const postSearchIndex = useMemo(
-    () =>
-      subTopic && threadSearchIndexes[subTopic.id]
-        ? {
-            entries: threadSearchIndexes[subTopic.id].posts.map((post) => ({
-              postId: post.postId,
-              haystack: createSearchHaystack([
-                post.content,
-                post.poll?.question ?? '',
-                post.poll?.description ?? '',
-                ...(post.poll?.options.map((option) => option.label) ?? []),
-                post.authorUserId,
-              ]),
-            })),
-          }
-        : buildThreadPostSearchIndex(threadPosts, users),
-    [subTopic, threadPosts, threadSearchIndexes, users]
+    () => buildThreadPostSearchIndex(threadPosts, users),
+    [threadPosts, users]
   );
   const filteredThreadPosts = useMemo(
     () => searchThreadPosts(postSearchIndex, threadPosts, deferredSearchQuery),
@@ -299,18 +275,6 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
     ? (displayPosts.length - virtualWindow.end) * THREAD_VIRTUAL_ROW_ESTIMATE
     : 0;
   const renderWindowSize = renderedPosts.length;
-  const visibleAuthorIds = useMemo(
-    () => [
-      ...new Set(
-        renderedPosts
-          .map((post) => post.authorUserId)
-          .filter(Boolean)
-          .concat(pinnedThreadPosts.map((post) => post.authorUserId))
-      ),
-    ],
-    [pinnedThreadPosts, renderedPosts]
-  );
-
   const canLoadMore = visibleCount < regularThreadPosts.length;
   const canModerate = currentUser.role !== 'Member';
   const canLockSubTopic = canModerate;
@@ -337,7 +301,13 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
     return '';
   }, [authenticatedAddress, currentUser.id]);
   const pollVoterId = authenticatedAddress ?? currentUser.id;
+  const threadState = id ? threadStates[id] : undefined;
+  const isThreadLoaded = threadState?.isLoaded === true;
+  const isThreadPostsLoading = threadState?.isLoading === true;
   const isComposerDisabled =
+    !isAuthenticated ||
+    !activeAuthName ||
+    !isThreadLoaded ||
     !hasSubTopicAccess ||
     subTopic?.status === 'locked' ||
     subTopic?.visibility === 'hidden';
@@ -347,7 +317,13 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
       ? 'This sub-topic is hidden.'
       : subTopic?.status === 'locked'
         ? 'This sub-topic is locked.'
-        : null;
+        : !isAuthenticated
+          ? 'Authenticate with Qortal to post.'
+          : !activeAuthName
+            ? 'Your account has no registered Qortal name. Register a name in Hub before posting.'
+            : !isThreadLoaded
+              ? 'Wait until the thread has been loaded.'
+              : null;
 
   useEffect(() => {
     if (!shouldAutoOpenComposer) {
@@ -373,133 +349,6 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
     navigate,
     resetComposer,
     shouldAutoOpenComposer,
-  ]);
-
-  useEffect(() => {
-    let active = true;
-    const missingAuthorIds = visibleAuthorIds.filter(
-      (authorUserId) =>
-        authorRolesByUserId[authorUserId] === undefined &&
-        !requestedAuthorRolesRef.current.has(authorUserId)
-    );
-
-    if (missingAuthorIds.length === 0) {
-      return () => {
-        active = false;
-      };
-    }
-
-    missingAuthorIds.forEach((authorUserId) => {
-      requestedAuthorRolesRef.current.add(authorUserId);
-    });
-
-    const maybeWindow = window as Window & {
-      requestIdleCallback?: (
-        callback: IdleRequestCallback,
-        options?: IdleRequestOptions
-      ) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-
-    const resolveRoleBatch = async (authorIds: string[]) => {
-      const resolvedEntries = await Promise.all(
-        authorIds.map(async (authorUserId) => {
-          const directRole = resolveRoleForAddress(authorUserId, roleRegistry);
-          if (directRole !== 'Member') {
-            return [authorUserId, directRole] as const;
-          }
-
-          const knownAddress =
-            userMap.get(authorUserId)?.address?.trim() ||
-            resolvedAuthorAddressRef.current.get(authorUserId) ||
-            null;
-          if (knownAddress) {
-            return [
-              authorUserId,
-              resolveRoleForAddress(knownAddress, roleRegistry),
-            ] as const;
-          }
-
-          try {
-            const resolvedAddress =
-              await resolveNameWalletAddress(authorUserId);
-            resolvedAuthorAddressRef.current.set(authorUserId, resolvedAddress);
-
-            return [
-              authorUserId,
-              resolveRoleForAddress(resolvedAddress, roleRegistry),
-            ] as const;
-          } catch {
-            resolvedAuthorAddressRef.current.set(authorUserId, null);
-            return [authorUserId, 'Member'] as const;
-          }
-        })
-      );
-
-      if (!active) {
-        return;
-      }
-
-      setAuthorRolesByUserId((current) => ({
-        ...current,
-        ...Object.fromEntries(resolvedEntries),
-      }));
-    };
-
-    const resolveAuthorRoles = async () => {
-      const endTiming = perfDebugTimeStart('thread-page-author-role-load', {
-        threadId: id ?? null,
-        authorCount: missingAuthorIds.length,
-        renderedPostCount: renderedPosts.length,
-      });
-      await resolveRoleBatch(
-        missingAuthorIds.slice(0, AUTHOR_ROLE_INITIAL_BATCH_SIZE)
-      );
-
-      for (
-        let startIndex = AUTHOR_ROLE_INITIAL_BATCH_SIZE;
-        startIndex < missingAuthorIds.length && active;
-        startIndex += AUTHOR_ROLE_BATCH_SIZE
-      ) {
-        await new Promise<void>((resolve) => {
-          if (typeof maybeWindow.requestIdleCallback === 'function') {
-            maybeWindow.requestIdleCallback(() => resolve(), { timeout: 1200 });
-            return;
-          }
-
-          window.setTimeout(resolve, 120);
-        });
-
-        if (!active) {
-          return;
-        }
-
-        await resolveRoleBatch(
-          missingAuthorIds.slice(
-            startIndex,
-            startIndex + AUTHOR_ROLE_BATCH_SIZE
-          )
-        );
-      }
-
-      endTiming({
-        threadId: id ?? null,
-        resolvedAuthorCount: missingAuthorIds.length,
-      });
-    };
-
-    void resolveAuthorRoles();
-
-    return () => {
-      active = false;
-    };
-  }, [
-    authorRolesByUserId,
-    id,
-    renderedPosts.length,
-    roleRegistry,
-    userMap,
-    visibleAuthorIds,
   ]);
 
   const handleToggleSubTopicStatus = async () => {
@@ -602,35 +451,53 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
     onSearchQueryChange('');
   }, [id, onSearchQueryChange]);
 
+  const hasSubTopic = Boolean(subTopic);
   useEffect(() => {
-    setHasInitialThreadLoadCompleted(false);
-  }, [id]);
-
-  useEffect(() => {
-    if (!id || !subTopic) {
+    if (!id || !hasSubTopic) {
       return;
     }
 
     let active = true;
+    setThreadLoadError(null);
+    pendingRetryRef.current = 0;
     void loadThreadPosts(id).then((result) => {
-      if (!active) {
-        return;
+      if (active && !result.ok) {
+        setThreadLoadError(result.error ?? 'Unable to load thread posts.');
       }
-      setHasInitialThreadLoadCompleted(true);
-      setThreadLoadError(
-        result.ok ? null : (result.error ?? 'Unable to load thread posts.')
-      );
     });
 
     return () => {
       active = false;
     };
-  }, [id, loadThreadPosts, subTopic]);
+  }, [hasSubTopic, id, loadThreadPosts]);
+
+  // Look again while some documents are still being downloaded to the node.
+  const isThreadIncomplete = threadState?.isIncomplete === true;
+  useEffect(() => {
+    if (!id || !isThreadIncomplete || isThreadPostsLoading) {
+      return;
+    }
+
+    const delay =
+      PENDING_POST_RETRY_DELAYS_MS[
+        Math.min(
+          pendingRetryRef.current,
+          PENDING_POST_RETRY_DELAYS_MS.length - 1
+        )
+      ];
+    const timeoutId = window.setTimeout(() => {
+      pendingRetryRef.current += 1;
+      void loadThreadPosts(id);
+    }, delay);
+    return () => {
+      window.clearTimeout(timeoutId);
+    };
+  }, [id, isThreadIncomplete, isThreadPostsLoading, loadThreadPosts]);
 
   const shouldShowThreadEmptyState =
-    hasInitialThreadLoadCompleted &&
+    isThreadLoaded &&
     !isThreadPostsLoading &&
-    !threadLoadError &&
+    !threadState?.pendingCount &&
     displayPosts.length === 0 &&
     pinnedThreadPosts.length === 0;
   const isCreatingFirstPost =
@@ -709,6 +576,13 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
     },
     [togglePostPin]
   );
+
+  const handleLikePost = async (postId: string) => {
+    const result = await likePost(postId);
+    if (!result.ok) {
+      setModerationFeedback(result.error ?? 'Unable to like post.');
+    }
+  };
 
   const handleVoteOnPoll = async (postId: string, optionIds: string[]) => {
     const result = await voteOnPoll({ postId, optionIds });
@@ -1231,8 +1105,17 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
         onAmountChange={setTipAmount}
         onSend={() => void submitTip()}
       />
-      {isThreadPostsLoading ? (
+      {isThreadPostsLoading && !isThreadLoaded ? (
         <p className="text-ui-muted text-xs">Loading thread data from QDN...</p>
+      ) : null}
+      {threadState?.pendingCount ? (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          {threadState.pendingCount} posts are still being downloaded to this
+          node and will appear when ready.
+        </p>
+      ) : null}
+      {subTopic.access !== 'everyone' || subTopic.visibility === 'hidden' ? (
+        <PublicContentNotice />
       ) : null}
 
       <section className="forum-card p-4">
@@ -1271,7 +1154,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
               post={post}
               searchQuery={deferredSearchQuery}
               author={userMap.get(post.authorUserId)}
-              authorRole={authorRolesByUserId[post.authorUserId] ?? 'Member'}
+              authorRole={roleOfName(rolesByName, post.authorUserId)}
               repliedPost={
                 post.parentPostId
                   ? (threadPostMap.get(post.parentPostId) ?? null)
@@ -1296,7 +1179,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
               tipCount={post.tips}
               pollVoterId={pollVoterId}
               canClosePoll={canModerate}
-              onLike={likePost}
+              onLike={handleLikePost}
               onVoteOnPoll={handleVoteOnPoll}
               onClosePoll={handleClosePoll}
               onReply={openReplyComposer}
@@ -1321,7 +1204,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
             post={post}
             searchQuery={deferredSearchQuery}
             author={userMap.get(post.authorUserId)}
-            authorRole={authorRolesByUserId[post.authorUserId] ?? 'Member'}
+            authorRole={roleOfName(rolesByName, post.authorUserId)}
             repliedPost={
               post.parentPostId
                 ? (threadPostMap.get(post.parentPostId) ?? null)
@@ -1344,7 +1227,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
             tipCount={post.tips}
             pollVoterId={pollVoterId}
             canClosePoll={canModerate}
-            onLike={likePost}
+            onLike={handleLikePost}
             onVoteOnPoll={handleVoteOnPoll}
             onClosePoll={handleClosePoll}
             onReply={openReplyComposer}

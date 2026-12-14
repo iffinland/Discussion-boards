@@ -1,49 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAuth } from 'qapp-core';
-import { createAvatarLink } from 'qapp-core';
+import { createAvatarLink, useAuth } from 'qapp-core';
 
+import { resolveRoleForAddress } from '../../../services/forum/forumRoles';
 import {
-  getAccountNames,
-  getUserAccount,
-} from '../../../services/qortal/walletService';
-import { forumQdnService } from '../../../services/qdn/forumQdnService';
-import {
-  forumSearchIndexService,
-  type ThreadSearchSnapshot,
-  type TopicDirectorySnapshot,
-} from '../../../services/qdn/forumSearchIndexService';
+  forumQdnService,
+  type ForumStructure,
+} from '../../../services/qdn/forumQdnService';
+import { removeObsoleteStorage } from '../../../services/qdn/forumRecords';
 import {
   createDefaultRoleRegistry,
   forumRolesService,
-  resolveRoleForAddress,
+  type ForumAuthority,
 } from '../../../services/qdn/forumRolesService';
 import { isQortalRequestAvailable } from '../../../services/qortal/qortalClient';
-import { perfDebugTimeStart } from '../../../services/perf/perfDebug';
-import type {
-  ForumRoleRegistry,
-  Post,
-  SubTopic,
-  Topic,
-  User,
-} from '../../../types';
+import { getAccountNames } from '../../../services/qortal/walletService';
+import type { Post, User } from '../../../types';
 
-type ForumAuthMode = 'qortal';
 export type ForumLoadStatus =
   | 'initializing'
   | 'waiting-qortal'
-  | 'loading-auth'
   | 'loading-roles'
-  | 'loading-index'
   | 'loading-qdn'
   | 'ready'
   | 'empty-confirmed'
   | 'error';
-
-type BootstrapSession = {
-  user: User;
-  authenticatedAddress: string | null;
-  identityKey: string;
-};
 
 const GUEST_USER: User = {
   id: 'qortal-guest',
@@ -56,560 +36,397 @@ const GUEST_USER: User = {
   joinedAt: new Date(0).toISOString(),
 };
 
-const QORTAL_BRIDGE_MAX_PROBES = 16;
-const QORTAL_BRIDGE_PROBE_DELAY_MS = 250;
+const BRIDGE_PROBE_DELAY_MS = 250;
+const BRIDGE_PROBES_BEFORE_NOTICE = 16;
+const EMPTY_RECHECK_DELAY_MS = 2000;
+/** While documents are still being downloaded, look again after these waits. */
+const PENDING_RETRY_DELAYS_MS = [3000, 5000, 10_000, 20_000, 30_000];
+const REFRESH_DELAYS_MS = [3000, 6000, 12_000, 30_000, 60_000, 120_000];
 
-const hasForumStructure = (input: {
-  topics: unknown[];
-  subTopics: unknown[];
-}) => input.topics.length > 0 || input.subTopics.length > 0;
+const EMPTY_STRUCTURE: ForumStructure = {
+  topics: [],
+  subTopics: [],
+  postCounts: {},
+  pendingCount: 0,
+  isIncomplete: false,
+  incompleteIds: [],
+};
 
-const sleep = async (durationMs: number) => {
-  await new Promise<void>((resolve) => {
+const UNKNOWN_AUTHORITY: ForumAuthority = {
+  registry: createDefaultRoleRegistry(),
+  rolesByName: {},
+  isCurrent: false,
+};
+
+const sleep = (durationMs: number) =>
+  new Promise<void>((resolve) => {
     setTimeout(resolve, durationMs);
   });
-};
 
 const toUniqueNames = (input: Array<string | null | undefined>) => {
-  const seen = new Set<string>();
-  const next: string[] = [];
-
+  const byKey = new Map<string, string>();
   input.forEach((value) => {
-    const normalized = value?.trim();
-    if (!normalized) {
-      return;
+    const name = value?.trim();
+    if (name && !byKey.has(name.toLowerCase())) {
+      byKey.set(name.toLowerCase(), name);
     }
-
-    const key = normalized.toLowerCase();
-    if (seen.has(key)) {
-      return;
-    }
-
-    seen.add(key);
-    next.push(normalized);
   });
-
-  return next;
+  return [...byKey.values()];
 };
 
-const mergeUsersFromForumData = (
-  baseUsers: User[],
-  topics: Topic[],
-  subTopics: SubTopic[],
-  posts: Post[]
-) => {
-  const nextUsers = [...baseUsers];
-  const seen = new Set(nextUsers.map((user) => user.id));
+const hasContent = (structure: ForumStructure) =>
+  structure.topics.length > 0 || structure.subTopics.length > 0;
 
-  const authorIds = new Set<string>();
-  topics.forEach((topic) => authorIds.add(topic.createdByUserId));
-  subTopics.forEach((subTopic) => authorIds.add(subTopic.authorUserId));
-  posts.forEach((post) => authorIds.add(post.authorUserId));
+const toErrorMessage = (error: unknown) =>
+  error instanceof Error && error.message
+    ? error.message
+    : 'Failed to load forum data. This might be due to QDN sync delays or network issues.';
 
-  authorIds.forEach((id) => {
-    if (!id || seen.has(id)) {
+const useForumIdentity = () => {
+  const { address, name, primaryName, authenticateUser } = useAuth();
+  const authenticatedAddress = address?.trim() || null;
+  const [accountNames, setAccountNames] = useState<{
+    address: string;
+    names: string[];
+  } | null>(null);
+  const [selectedName, setActiveAuthName] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!authenticatedAddress) {
       return;
     }
 
-    nextUsers.push({
-      id,
-      username: id,
-      displayName: id,
-      address: null,
-      avatarUrl: createAvatarLink(id),
-      role: 'Member',
-      avatarColor: 'bg-cyan-500',
-      joinedAt: new Date().toISOString(),
-    });
-    seen.add(id);
-  });
+    let active = true;
+    getAccountNames(authenticatedAddress)
+      .then((names) => {
+        if (active) {
+          setAccountNames({ address: authenticatedAddress, names });
+        }
+      })
+      .catch(() => {
+        // The names reported by Hub are still available.
+      });
+    return () => {
+      active = false;
+    };
+  }, [authenticatedAddress]);
 
-  return nextUsers;
-};
-
-const toForumStructureFromTopicDirectory = (
-  snapshot: TopicDirectorySnapshot
-) => {
-  const fallbackCreatedAt = new Date(0).toISOString();
-
-  const topicsFromIndex: Topic[] = snapshot.topics.map((topic) => ({
-    id: topic.topicId,
-    title: topic.title,
-    description: topic.description,
-    createdByUserId: 'qdn-index',
-    createdAt: fallbackCreatedAt,
-    sortOrder: topic.sortOrder,
-    status: topic.status,
-    visibility: topic.visibility,
-    subTopicAccess: topic.subTopicAccess,
-    allowedAddresses: topic.allowedAddresses,
-  }));
-
-  const subTopicsFromIndex: SubTopic[] = snapshot.subTopics.map((subTopic) => ({
-    id: subTopic.subTopicId,
-    topicId: subTopic.topicId,
-    title: subTopic.title,
-    description: subTopic.description,
-    authorUserId: subTopic.authorUserId || 'qdn-index',
-    createdAt: subTopic.lastPostAt || fallbackCreatedAt,
-    lastPostAt: subTopic.lastPostAt || fallbackCreatedAt,
-    lastPostAuthorUserId:
-      subTopic.lastPostAuthorUserId || subTopic.authorUserId || 'qdn-index',
-    isPinned: subTopic.isPinned,
-    pinnedAt: subTopic.pinnedAt,
-    isSolved: subTopic.isSolved,
-    solvedAt: subTopic.solvedAt,
-    solvedByUserId: subTopic.solvedByUserId,
-    isPoll: subTopic.isPoll,
-    access: subTopic.access,
-    allowedAddresses: subTopic.allowedAddresses,
-    status: subTopic.status,
-    visibility: subTopic.visibility,
-    lastModerationAction: subTopic.lastModerationAction ?? null,
-    lastModerationReason: subTopic.lastModerationReason ?? null,
-    lastModeratedByUserId: subTopic.lastModeratedByUserId ?? null,
-    lastModeratedAt: subTopic.lastModeratedAt ?? null,
-  }));
+  const availableAuthNames = useMemo(
+    () =>
+      toUniqueNames([
+        primaryName,
+        name,
+        ...(accountNames?.address === authenticatedAddress
+          ? accountNames.names
+          : []),
+      ]),
+    [accountNames, authenticatedAddress, name, primaryName]
+  );
+  const activeAuthName =
+    availableAuthNames.find((item) => item === selectedName) ??
+    availableAuthNames[0] ??
+    null;
 
   return {
-    topics: topicsFromIndex,
-    subTopics: subTopicsFromIndex,
+    authenticatedAddress,
+    availableAuthNames,
+    activeAuthName,
+    setActiveAuthName,
+    authenticate: authenticateUser,
+    hasAuthSignal: Boolean(authenticatedAddress || name || primaryName),
   };
 };
 
 export const useForumDataQuery = () => {
-  const auth = useAuth();
-  const { address, name, primaryName, isLoadingUser, authenticateUser } = auth;
-  const [users, setUsers] = useState<User[]>([GUEST_USER]);
-  const [topics, setTopics] = useState<Topic[]>([]);
-  const [subTopics, setSubTopics] = useState<SubTopic[]>([]);
+  const {
+    authenticatedAddress,
+    availableAuthNames,
+    activeAuthName,
+    setActiveAuthName,
+    authenticate: authenticateUser,
+    hasAuthSignal,
+  } = useForumIdentity();
+  const [structure, setStructure] = useState(EMPTY_STRUCTURE);
+  const [authority, setAuthority] = useState(UNKNOWN_AUTHORITY);
   const [posts, setPosts] = useState<Post[]>([]);
-  const [currentUserId, setCurrentUserId] = useState<string>(GUEST_USER.id);
-  const [availableAuthNames, setAvailableAuthNames] = useState<string[]>([]);
-  const [activeAuthName, setActiveAuthName] = useState<string | null>(null);
-  const [isAuthReady, setIsAuthReady] = useState<boolean>(false);
-  const [authenticatedAddress, setAuthenticatedAddress] = useState<
-    string | null
-  >(null);
-  const [roleRegistry, setRoleRegistry] = useState<ForumRoleRegistry>(
-    createDefaultRoleRegistry()
-  );
-  const [topicDirectoryIndex, setTopicDirectoryIndex] =
-    useState<TopicDirectorySnapshot | null>(null);
-  const [threadSearchIndexes, setThreadSearchIndexes] = useState<
-    Record<string, ThreadSearchSnapshot>
-  >({});
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [isRetrying, setIsRetrying] = useState<boolean>(false);
-  const [loadingStage, setLoadingStage] = useState<string>('Initializing...');
   const [loadStatus, setLoadStatus] = useState<ForumLoadStatus>('initializing');
-  const [qortalBridgeProbe, setQortalBridgeProbe] = useState(0);
-  const loadedIdentityRef = useRef<string | null>(null);
-  const authMode: ForumAuthMode = 'qortal';
+  const [loadingStage, setLoadingStage] = useState('Initializing...');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [isBridgeFound, setIsBridgeFound] = useState(isQortalRequestAvailable);
+  // Loads can overlap; a result never replaces one that was started later.
+  const lastStartedRef = useRef(0);
+  const lastAppliedRef = useRef(0);
+  const isBridgeReady = isBridgeFound || hasAuthSignal;
 
-  const currentUser = useMemo(() => {
-    const baseUser =
-      users.find((user) => user.id === currentUserId) ?? users[0];
-
-    if (baseUser.id === GUEST_USER.id) {
-      return baseUser;
-    }
-
-    return {
-      ...baseUser,
-      address: authenticatedAddress,
-      role: resolveRoleForAddress(authenticatedAddress, roleRegistry),
-    };
-  }, [authenticatedAddress, currentUserId, roleRegistry, users]);
+  useEffect(removeObsoleteStorage, []);
 
   useEffect(() => {
-    let active = true;
+    if (isBridgeReady) {
+      return;
+    }
 
-    const syncAccountNames = async () => {
-      const normalizedAddress = address?.trim();
-      const primary = primaryName?.trim();
-      const authName = name?.trim();
-      const known = toUniqueNames([primary, authName]);
-
-      if (!normalizedAddress) {
-        if (!active) {
-          return;
-        }
-        setAvailableAuthNames(known);
-        setActiveAuthName((current) => current ?? known[0] ?? null);
-        return;
+    setLoadStatus('waiting-qortal');
+    setLoadingStage('Waiting for Qortal bridge...');
+    let probes = 0;
+    const intervalId = window.setInterval(() => {
+      probes += 1;
+      if (isQortalRequestAvailable()) {
+        setIsBridgeFound(true);
+      } else if (probes === BRIDGE_PROBES_BEFORE_NOTICE) {
+        setLoadingStage('No Qortal environment detected.');
+        setLoadStatus('empty-confirmed');
       }
-
-      try {
-        const resolved = await getAccountNames(normalizedAddress);
-        if (!active) {
-          return;
-        }
-
-        const merged = toUniqueNames([...known, ...resolved]);
-        setAvailableAuthNames(merged);
-        setActiveAuthName((current) => {
-          if (current && merged.includes(current)) {
-            return current;
-          }
-
-          if (primary && merged.includes(primary)) {
-            return primary;
-          }
-
-          if (authName && merged.includes(authName)) {
-            return authName;
-          }
-
-          return merged[0] ?? null;
-        });
-      } catch {
-        if (!active) {
-          return;
-        }
-
-        setAvailableAuthNames(known);
-        setActiveAuthName((current) => current ?? known[0] ?? null);
-      }
-    };
-
-    void syncAccountNames();
+    }, BRIDGE_PROBE_DELAY_MS);
 
     return () => {
-      active = false;
+      window.clearInterval(intervalId);
     };
-  }, [address, name, primaryName]);
+  }, [isBridgeReady, loadAttempt]);
 
-  const applyForumStructure = useCallback(
-    (baseUsers: User[], nextTopics: Topic[], nextSubTopics: SubTopic[]) => {
-      setTopics(nextTopics);
-      setSubTopics(nextSubTopics);
-      setUsers(
-        mergeUsersFromForumData(baseUsers, nextTopics, nextSubTopics, [])
-      );
-      setPosts([]);
+  const applyStructure = useCallback((ticket: number, next: ForumStructure) => {
+    if (ticket < lastAppliedRef.current) {
+      return;
+    }
+    lastAppliedRef.current = ticket;
+    setStructure(next);
+  }, []);
+
+  /** Reads the current state of the forum again and shows it. */
+  const reloadStructure = useCallback(
+    async (roles: ForumAuthority['rolesByName']) => {
+      lastStartedRef.current += 1;
+      const ticket = lastStartedRef.current;
+      const next = await forumQdnService.loadForumStructure(roles);
+      applyStructure(ticket, next);
+      return next;
     },
-    []
+    [applyStructure]
   );
 
-  useEffect(() => {
-    let active = true;
-    const hasAuthSignal = Boolean(
-      address?.trim() || name?.trim() || primaryName?.trim() || isLoadingUser
+  const reloadAuthority = useCallback(async () => {
+    const next = await forumRolesService.loadAuthority();
+    // Keep the object while nothing changed, so open threads are not reloaded.
+    setAuthority((current) =>
+      JSON.stringify(current) === JSON.stringify(next) ? current : next
     );
-    const isQortal = isQortalRequestAvailable() || hasAuthSignal;
+    return next;
+  }, []);
 
-    if (!isQortal) {
-      if (qortalBridgeProbe < QORTAL_BRIDGE_MAX_PROBES) {
-        setIsAuthReady(false);
-        setLoadStatus('waiting-qortal');
-        setLoadingStage('Waiting for Qortal bridge...');
-        const timeoutId = window.setTimeout(() => {
-          setQortalBridgeProbe((current) => current + 1);
-        }, QORTAL_BRIDGE_PROBE_DELAY_MS);
+  useEffect(() => {
+    if (!isBridgeReady) {
+      return;
+    }
 
-        return () => {
-          active = false;
-          window.clearTimeout(timeoutId);
-        };
-      }
+    let active = true;
+    let refreshTimeout: ReturnType<typeof setTimeout> | null = null;
 
-      loadedIdentityRef.current = null;
-      setUsers([GUEST_USER]);
-      setTopics([]);
-      setSubTopics([]);
-      setPosts([]);
-      setCurrentUserId(GUEST_USER.id);
-      setAuthenticatedAddress(null);
-      setAvailableAuthNames([]);
-      setActiveAuthName(null);
-      setRoleRegistry(createDefaultRoleRegistry());
-      setTopicDirectoryIndex(null);
-      setThreadSearchIndexes({});
+    const scheduleRefresh = (attempt: number) => {
+      refreshTimeout = setTimeout(
+        async () => {
+          try {
+            const nextAuthority = await reloadAuthority();
+            if (!active) {
+              return;
+            }
+            const next = await reloadStructure(nextAuthority.rolesByName);
+            if (!active || (nextAuthority.isCurrent && !next.isIncomplete)) {
+              return;
+            }
+          } catch {
+            // Keep what is shown and try again later.
+          }
+          if (active) {
+            scheduleRefresh(attempt + 1);
+          }
+        },
+        REFRESH_DELAYS_MS[Math.min(attempt, REFRESH_DELAYS_MS.length - 1)]
+      );
+    };
+
+    const load = async () => {
+      let isPreviewShown = false;
       setLoadError(null);
-      setLoadingStage('No Qortal environment detected.');
-      setLoadStatus('empty-confirmed');
-      setIsAuthReady(true);
-      return () => {
-        active = false;
-      };
-    }
-
-    const identity =
-      activeAuthName?.trim() ||
-      primaryName?.trim() ||
-      name?.trim() ||
-      address?.trim() ||
-      '';
-
-    if (isLoadingUser) {
-      setIsAuthReady(false);
-      setLoadStatus('loading-auth');
-      setLoadingStage('Loading authentication...');
-      return () => {
-        active = false;
-      };
-    }
-
-    const identityKey = identity || GUEST_USER.id;
-
-    if (loadedIdentityRef.current === identityKey) {
-      setIsAuthReady(true);
-      return () => {
-        active = false;
-      };
-    }
-
-    const bootstrapQdnData = async () => {
-      const endTiming = perfDebugTimeStart('initial-forum-data-load', {
-        identityKey,
-        mode: identity ? 'authenticated' : 'guest',
-      });
-      let session: BootstrapSession | null = null;
+      setLoadStatus('loading-roles');
+      setLoadingStage('Loading forum roles...');
 
       try {
-        setIsAuthReady(false);
-        setLoadError(null);
-        setLoadStatus('loading-auth');
-        setLoadingStage('Loading authentication...');
-
-        const authenticatedAddressPromise = identity
-          ? address?.trim()
-            ? Promise.resolve(address.trim())
-            : getUserAccount()
-                .then((account) => account.address?.trim() ?? '')
-                .catch(() => '')
-          : Promise.resolve('');
-
-        setLoadingStage('Loading forum roles...');
-        setLoadStatus('loading-roles');
-        const [registryResult, addressResult] = await Promise.allSettled([
-          forumRolesService.loadRoleRegistry(),
-          authenticatedAddressPromise,
-        ]);
-
-        if (!active) {
-          return;
-        }
-
-        const nextRoleRegistry =
-          registryResult.status === 'fulfilled'
-            ? registryResult.value
-            : createDefaultRoleRegistry();
-        const nextAuthenticatedAddress =
-          identity && addressResult.status === 'fulfilled'
-            ? addressResult.value || null
-            : null;
-
-        const nextUser = identity
-          ? {
-              id: identity,
-              username: identity,
-              displayName: identity,
-              address: nextAuthenticatedAddress,
-              avatarUrl: createAvatarLink(identity),
-              role: 'Member' as const,
-              avatarColor: 'bg-cyan-600',
-              joinedAt: new Date().toISOString(),
-            }
-          : GUEST_USER;
-
-        session = {
-          identityKey,
-          authenticatedAddress: nextAuthenticatedAddress,
-          user: identity
-            ? {
-                ...nextUser,
-                role: resolveRoleForAddress(
-                  nextAuthenticatedAddress,
-                  nextRoleRegistry
-                ),
-              }
-            : GUEST_USER,
-        };
-
-        setAuthenticatedAddress(session.authenticatedAddress);
-        setRoleRegistry(nextRoleRegistry);
-        setThreadSearchIndexes({});
-        setCurrentUserId(session.user.id);
-        loadedIdentityRef.current = identityKey;
-
-        setLoadingStage('Loading forum structure...');
-        setLoadStatus('loading-index');
-        const nextTopicDirectoryIndex =
-          await forumSearchIndexService.loadTopicDirectoryIndex();
-        if (!active) {
-          return;
-        }
-        setTopicDirectoryIndex(nextTopicDirectoryIndex);
-
-        if (
-          nextTopicDirectoryIndex &&
-          hasForumStructure(nextTopicDirectoryIndex)
-        ) {
-          const indexedStructure = toForumStructureFromTopicDirectory(
-            nextTopicDirectoryIndex
-          );
-          applyForumStructure(
-            [session.user],
-            indexedStructure.topics,
-            indexedStructure.subTopics
-          );
-          endTiming({
-            usedTopicDirectoryIndex: true,
-            topicCount: indexedStructure.topics.length,
-            subTopicCount: indexedStructure.subTopics.length,
-          });
-          setLoadingStage('Ready');
-          setLoadStatus('ready');
-          setIsAuthReady(true);
-        } else {
-          setLoadingStage(
-            nextTopicDirectoryIndex
-              ? 'Topic index is empty, checking QDN resources...'
-              : 'Loading topics from QDN...'
-          );
-          setLoadStatus('loading-qdn');
-          let remoteData = await forumQdnService.loadForumStructureCached({
-            force: Boolean(nextTopicDirectoryIndex),
-          });
+        for (let attempt = 0; active; attempt += 1) {
+          const nextAuthority = await reloadAuthority();
           if (!active) {
             return;
           }
 
-          if (!hasForumStructure(remoteData)) {
-            setLoadingStage('No topics found yet, rechecking QDN resources...');
-            await sleep(2000);
-            remoteData = await forumQdnService.loadForumStructureCached({
-              force: true,
-            });
-            if (!active) {
-              return;
+          setLoadStatus('loading-qdn');
+          setLoadingStage('Loading topics from QDN...');
+          lastStartedRef.current += 1;
+          const ticket = lastStartedRef.current;
+          const next = await forumQdnService.loadForumStructure(
+            nextAuthority.rolesByName,
+            (preview) => {
+              if (active && hasContent(preview)) {
+                isPreviewShown = true;
+                applyStructure(ticket, preview);
+                setLoadStatus('ready');
+                setLoadingStage('Ready');
+              }
             }
+          );
+          if (!active) {
+            return;
           }
 
-          if (nextTopicDirectoryIndex && !hasForumStructure(remoteData)) {
+          if (hasContent(next)) {
+            applyStructure(ticket, next);
+            setLoadStatus('ready');
+            setLoadingStage('Ready');
+            if (next.isIncomplete || !nextAuthority.isCurrent) {
+              scheduleRefresh(0);
+            }
+            return;
+          }
+
+          const isWaitingForData =
+            next.isIncomplete || !nextAuthority.isCurrent;
+          if (!isWaitingForData && attempt > 0) {
+            applyStructure(ticket, next);
+            setLoadStatus('empty-confirmed');
+            setLoadingStage(
+              'No forum topics were found after QDN sync checks.'
+            );
+            return;
+          }
+          if (attempt >= PENDING_RETRY_DELAYS_MS.length) {
             throw new Error(
-              'The topic index is empty and direct QDN fallback did not return forum topics yet. This node may still be syncing QDN resources.'
+              nextAuthority.isCurrent
+                ? 'Forum QDN resources were found but are not readable yet. This node may still be syncing or building QDN data.'
+                : 'The forum role list could not be read from QDN yet. This node may still be syncing QDN data.'
             );
           }
 
-          applyForumStructure(
-            [session.user],
-            remoteData.topics,
-            remoteData.subTopics
-          );
-          endTiming({
-            usedTopicDirectoryIndex: false,
-            topicCount: remoteData.topics.length,
-            subTopicCount: remoteData.subTopics.length,
-          });
           setLoadingStage(
-            hasForumStructure(remoteData)
-              ? 'Ready'
-              : 'No forum topics were found after QDN sync checks.'
+            isWaitingForData
+              ? 'Waiting for this node to download the forum data...'
+              : 'No topics found yet, rechecking QDN resources...'
           );
-          setLoadStatus(
-            hasForumStructure(remoteData) ? 'ready' : 'empty-confirmed'
+          await sleep(
+            isWaitingForData
+              ? PENDING_RETRY_DELAYS_MS[attempt]
+              : EMPTY_RECHECK_DELAY_MS
           );
-          setIsAuthReady(true);
         }
       } catch (error) {
-        endTiming({ error: true });
         if (!active) {
           return;
         }
-
-        const errorMessage =
-          error instanceof Error
-            ? error.message
-            : 'Failed to load forum data. This might be due to QDN sync delays or network issues.';
-
-        setLoadError(errorMessage);
-        setLoadingStage('Error');
-        setLoadStatus('error');
-
-        if (session && session.user.id !== GUEST_USER.id) {
-          setAuthenticatedAddress(session.authenticatedAddress);
-          setUsers([session.user]);
-          setCurrentUserId(session.user.id);
-        } else {
-          setAuthenticatedAddress(null);
-          setUsers([GUEST_USER]);
-          setCurrentUserId(GUEST_USER.id);
+        if (isPreviewShown) {
+          scheduleRefresh(0);
+          return;
         }
-        setTopics([]);
-        setSubTopics([]);
-        setPosts([]);
-        setRoleRegistry(createDefaultRoleRegistry());
-        setTopicDirectoryIndex(null);
-        setThreadSearchIndexes({});
-        loadedIdentityRef.current = session ? identityKey : null;
-        setIsAuthReady(true);
+        setLoadError(toErrorMessage(error));
+        setLoadStatus('error');
+        setLoadingStage('Error');
       }
     };
 
-    void bootstrapQdnData();
+    void load();
 
     return () => {
       active = false;
+      if (refreshTimeout) {
+        clearTimeout(refreshTimeout);
+      }
     };
   }, [
-    activeAuthName,
-    address,
-    applyForumStructure,
-    isLoadingUser,
-    name,
-    primaryName,
-    qortalBridgeProbe,
+    applyStructure,
+    isBridgeReady,
+    loadAttempt,
+    reloadAuthority,
+    reloadStructure,
   ]);
+
+  const currentUser = useMemo<User>(() => {
+    // An account without a registered name can read but not publish.
+    const identity = activeAuthName ?? authenticatedAddress;
+    if (!identity) {
+      return GUEST_USER;
+    }
+
+    return {
+      id: identity,
+      username: identity,
+      displayName: identity,
+      address: authenticatedAddress,
+      avatarUrl: activeAuthName ? createAvatarLink(activeAuthName) : null,
+      role: resolveRoleForAddress(authenticatedAddress, authority.registry),
+      avatarColor: 'bg-cyan-600',
+      joinedAt: new Date(0).toISOString(),
+    };
+  }, [activeAuthName, authenticatedAddress, authority.registry]);
+
+  const { topics, subTopics } = structure;
+  const users = useMemo<User[]>(() => {
+    const authorIds = new Set<string>([
+      ...topics.map((topic) => topic.createdByUserId),
+      ...subTopics.flatMap((subTopic) => [
+        subTopic.authorUserId,
+        subTopic.lastPostAuthorUserId,
+      ]),
+      ...posts.map((post) => post.authorUserId),
+    ]);
+    authorIds.delete(currentUser.id);
+
+    return [
+      currentUser,
+      ...[...authorIds].filter(Boolean).map((id) => ({
+        id,
+        username: id,
+        displayName: id,
+        address: null,
+        avatarUrl: createAvatarLink(id),
+        role: 'Member' as const,
+        avatarColor: 'bg-cyan-500',
+        joinedAt: new Date(0).toISOString(),
+      })),
+    ];
+  }, [currentUser, posts, subTopics, topics]);
 
   const authenticate = useCallback(async () => {
     await authenticateUser();
   }, [authenticateUser]);
 
   const retryLoadData = useCallback(() => {
-    setIsRetrying(true);
     setLoadError(null);
     setLoadStatus('initializing');
-    loadedIdentityRef.current = null;
-    setQortalBridgeProbe(0);
-    setIsAuthReady(false);
-
-    setTimeout(() => {
-      setIsRetrying(false);
-    }, 500);
+    setLoadingStage('Initializing...');
+    setLoadAttempt((current) => current + 1);
   }, []);
-
-  const isAuthenticated =
-    authMode === 'qortal' && currentUser.id !== GUEST_USER.id;
 
   return {
     users,
-    setUsers,
     topics,
-    setTopics,
     subTopics,
-    setSubTopics,
+    postCounts: structure.postCounts,
+    pendingStructureCount: structure.pendingCount,
     posts,
     setPosts,
     currentUser,
-    isAuthReady,
-    authMode,
-    isAuthenticated,
+    publishingName: activeAuthName,
+    isAuthReady:
+      loadStatus === 'ready' ||
+      loadStatus === 'empty-confirmed' ||
+      loadStatus === 'error',
+    isAuthenticated: currentUser.id !== GUEST_USER.id,
     authenticate,
     authenticatedAddress,
-    roleRegistry,
-    topicDirectoryIndex,
-    threadSearchIndexes,
-    setRoleRegistry,
-    setTopicDirectoryIndex,
-    setThreadSearchIndexes,
+    authority,
+    reloadAuthority,
+    reloadStructure,
     availableAuthNames,
     activeAuthName,
     setActiveAuthName,
     loadError,
-    isRetrying,
+    isRetrying: loadAttempt > 0 && loadStatus === 'initializing',
     loadingStage,
     loadStatus,
     retryLoadData,

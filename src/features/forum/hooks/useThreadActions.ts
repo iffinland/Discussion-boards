@@ -1,10 +1,13 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
 import {
   buildQortalShareLink,
   copyToClipboard,
 } from '../../../services/qortal/share';
-import { requestQortal } from '../../../services/qortal/qortalClient';
+import {
+  QortalTimeoutError,
+  requestQortal,
+} from '../../../services/qortal/qortalClient';
 import {
   getQortBalance,
   resolveNameWalletAddress,
@@ -66,6 +69,7 @@ export const useThreadActions = ({
   const [tipResolveError, setTipResolveError] = useState<string | null>(null);
   const [isResolvingTipRecipient, setIsResolvingTipRecipient] = useState(false);
   const [isSendingTip, setIsSendingTip] = useState(false);
+  const isSendingTipRef = useRef(false);
   const [qortBalance, setQortBalance] = useState<number | null>(null);
   const [isTipBalanceLoading, setIsTipBalanceLoading] = useState(false);
   const [tipTargetPostId, setTipTargetPostId] = useState<string | null>(null);
@@ -93,7 +97,9 @@ export const useThreadActions = ({
     setReplyTarget(null);
     setReplyAttachments([]);
     setPollDraft(null);
-    setFeedback(replyTarget ? 'Reply published.' : 'Post published.');
+    setFeedback(
+      result.warning ?? (replyTarget ? 'Reply published.' : 'Post published.')
+    );
     return true;
   }, [
     createPost,
@@ -243,6 +249,9 @@ export const useThreadActions = ({
   }, [isSendingTip]);
 
   const submitTip = useCallback(async () => {
+    if (isSendingTipRef.current) {
+      return;
+    }
     const parsedAmount = Number(tipAmount);
     const trimmedRecipientName = tipRecipientName.trim();
 
@@ -261,50 +270,56 @@ export const useThreadActions = ({
       return;
     }
 
+    isSendingTipRef.current = true;
     const resolvedAddress =
       tipRecipientAddress ?? (await resolveTipRecipient(trimmedRecipientName));
     if (!resolvedAddress) {
+      isSendingTipRef.current = false;
       setFeedback('Recipient wallet address could not be resolved.');
       return;
     }
 
+    setIsSendingTip(true);
     try {
-      setIsSendingTip(true);
       await requestQortal({
         action: 'SEND_COIN',
         coin: 'QORT',
         recipient: resolvedAddress,
         amount: parsedAmount,
       });
-
-      if (tipTargetPostId) {
-        const tipPersistResult = await tipPost(tipTargetPostId);
-        if (!tipPersistResult.ok) {
-          setFeedback(
-            tipPersistResult.error ??
-              `Tip sent to @${trimmedRecipientName}, but counter sync failed.`
-          );
-          return;
-        }
-      }
-
-      setIsTipModalOpen(false);
-      setTipAmount('0');
-      setFeedback(`Tip sent to @${trimmedRecipientName}.`);
-      try {
-        const balance = await getQortBalance();
-        setQortBalance(balance);
-      } catch {
-        // Keep last known balance if refresh fails.
-      }
     } catch (error) {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Tip transfer failed.';
-      setFeedback(message);
+      if (error instanceof QortalTimeoutError) {
+        // The payment may still go through, so it must not be offered again.
+        setIsTipModalOpen(false);
+        setFeedback(
+          'Hub did not report the result of the payment in time. Check your wallet before sending another tip.'
+        );
+      } else {
+        setFeedback(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Tip transfer failed.'
+        );
+      }
+      return;
     } finally {
+      isSendingTipRef.current = false;
       setIsSendingTip(false);
+    }
+
+    // The payment is done: from here on nothing may look like a failed tip.
+    setIsTipModalOpen(false);
+    setTipAmount('0');
+    setFeedback(`Tip sent to @${trimmedRecipientName}.`);
+    if (!tipTargetPostId) {
+      return;
+    }
+
+    const counterResult = await tipPost(tipTargetPostId);
+    if (!counterResult.ok) {
+      setFeedback(
+        `Tip sent to @${trimmedRecipientName}. Only the tip counter on the post was not updated.`
+      );
     }
   }, [
     qortBalance,

@@ -1,214 +1,85 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
-  useState,
   type ReactNode,
 } from 'react';
 
-import { useForumCommands } from '../features/forum/hooks/useForumCommands';
+import {
+  useForumCommands,
+  type ForumCommands,
+} from '../features/forum/hooks/useForumCommands';
 import {
   useForumDataQuery,
   type ForumLoadStatus,
 } from '../features/forum/hooks/useForumDataQuery';
-import type {
-  ForumMutationResult,
-  ForumPollDraft,
-  ForumUploadAttachmentResult,
-  ForumUploadImageResult,
-} from '../features/forum/types';
-import type {
-  ThreadSearchSnapshot,
-  TopicDirectorySnapshot,
-} from '../services/qdn/forumSearchIndexService';
-import { threadPostCache } from '../services/forum/threadPostCache';
 import {
-  reconcilePostCollections,
-  readRecentPostMutations,
-} from '../services/forum/postReconciliation';
-import {
-  clearThreadQuarantine,
-  isThreadQuarantined,
-  quarantineThread,
-} from '../services/forum/threadLoadQuarantine';
-import { forumSearchIndexService } from '../services/qdn/forumSearchIndexService';
-import { forumQdnService } from '../services/qdn/forumQdnService';
-import {
-  loadThreadIndexCached,
-  writeThreadIndexCache,
-} from '../services/qdn/threadIndexCache';
-import type {
-  ForumRoleRegistry,
-  Post,
-  PostAttachment,
-  SubTopic,
-  Topic,
-  TopicAccess,
-  User,
-} from '../types';
-
-type ForumAuthMode = 'qortal';
+  useForumThreads,
+  type ThreadState,
+} from '../features/forum/hooks/useForumThreads';
+import type { ForumMutationResult } from '../features/forum/types';
+import type { RolesByName } from '../services/forum/forumRoles';
+import type { ForumRoleRegistry, Post, SubTopic, Topic, User } from '../types';
 
 type ForumDataContextValue = {
   users: User[];
   currentUser: User;
   authenticatedAddress: string | null;
   roleRegistry: ForumRoleRegistry;
+  rolesByName: RolesByName;
+  /** False while the newest role list could not be read. */
+  areRolesCurrent: boolean;
   availableAuthNames: string[];
   activeAuthName: string | null;
-  topicDirectoryIndex: TopicDirectorySnapshot | null;
-  threadSearchIndexes: Record<string, ThreadSearchSnapshot>;
   topics: Topic[];
   subTopics: SubTopic[];
+  postCounts: Record<string, number>;
+  pendingStructureCount: number;
   posts: Post[];
-  authMode: ForumAuthMode;
+  threadStates: Record<string, ThreadState>;
   isAuthenticated: boolean;
   isAuthReady: boolean;
-  canSwitchUser: boolean;
-  isThreadPostsLoading: boolean;
   loadError: string | null;
   isRetrying: boolean;
   loadingStage: string;
   loadStatus: ForumLoadStatus;
 };
 
-type ForumActionsContextValue = {
+type ForumActionsContextValue = ForumCommands & {
   authenticate: () => Promise<void>;
-  setCurrentUser: (userId: string) => void;
+  setCurrentUser: (name: string) => void;
   retryLoadData: () => void;
-  createTopic: (input: {
-    title: string;
-    description: string;
-    status: Topic['status'];
-    subTopicAccess: TopicAccess;
-    allowedAddresses: string[];
-  }) => Promise<ForumMutationResult>;
-  reorderTopics: (orderedTopicIds: string[]) => Promise<ForumMutationResult>;
-  reorderPinnedSubTopics: (input: {
-    topicId: string;
-    orderedPinnedSubTopicIds: string[];
-  }) => Promise<ForumMutationResult>;
-  createSubTopic: (input: {
-    topicId: string;
-    title: string;
-    description: string;
-    access: TopicAccess;
-    allowedAddresses: string[];
-    isPoll?: boolean;
-  }) => Promise<ForumMutationResult>;
-  updateTopicSettings: (input: {
-    topicId: string;
-    title: string;
-    description: string;
-    status: Topic['status'];
-    visibility: Topic['visibility'];
-    subTopicAccess: TopicAccess;
-    allowedAddresses: string[];
-  }) => Promise<ForumMutationResult>;
-  updateSubTopicSettings: (input: {
-    subTopicId: string;
-    topicId?: string;
-    title: string;
-    description: string;
-    status: SubTopic['status'];
-    visibility: SubTopic['visibility'];
-    isPinned: boolean;
-    isSolved: boolean;
-    isPoll?: boolean;
-    access: TopicAccess;
-    allowedAddresses: string[];
-    moderationReason?: string | null;
-  }) => Promise<ForumMutationResult>;
-  toggleSubTopicSolved: (input: {
-    subTopicId: string;
-    reason?: string | null;
-  }) => Promise<ForumMutationResult>;
-  createPost: (input: {
-    subTopicId: string;
-    content: string;
-    parentPostId?: string | null;
-    attachments?: PostAttachment[];
-    poll?: ForumPollDraft | null;
-  }) => Promise<ForumMutationResult>;
-  upsertRoleAssignment: (input: {
-    address: string;
-    role: 'SuperAdmin' | 'Admin' | 'Moderator';
-  }) => Promise<ForumMutationResult>;
-  removeRoleAssignment: (address: string) => Promise<ForumMutationResult>;
-  uploadPostImage: (file: File) => Promise<ForumUploadImageResult>;
-  uploadPostAttachment: (file: File) => Promise<ForumUploadAttachmentResult>;
-  updatePost: (input: {
-    postId: string;
-    content: string;
-    attachments?: PostAttachment[];
-  }) => Promise<ForumMutationResult>;
-  togglePostPin: (postId: string) => Promise<ForumMutationResult>;
-  voteOnPoll: (input: {
-    postId: string;
-    optionIds: string[];
-  }) => Promise<ForumMutationResult>;
-  closePoll: (input: { postId: string }) => Promise<ForumMutationResult>;
-  deletePost: (input: {
-    postId: string;
-    reason?: string | null;
-  }) => Promise<ForumMutationResult>;
-  likePost: (postId: string) => void;
-  tipPost: (postId: string) => Promise<ForumMutationResult>;
   loadThreadPosts: (subTopicId: string) => Promise<ForumMutationResult>;
 };
+
+const PRELOADED_THREAD_COUNT = 2;
 
 const ForumDataContext = createContext<ForumDataContextValue | null>(null);
 const ForumActionsContext = createContext<ForumActionsContextValue | null>(
   null
 );
 
-const postsFromThreadIndex = (snapshot: ThreadSearchSnapshot): Post[] => {
-  return snapshot.posts.map((post) => ({
-    id: post.postId,
-    subTopicId: snapshot.subTopicId,
-    authorUserId: post.authorUserId,
-    parentPostId: post.parentPostId,
-    content: post.content,
-    attachments: post.attachments,
-    poll: post.poll ?? null,
-    createdAt: post.createdAt,
-    updatedAt: post.updatedAt ?? post.editedAt ?? post.createdAt,
-    editedAt: post.editedAt ?? null,
-    isPinned: post.isPinned === true,
-    pinnedAt: post.pinnedAt ?? null,
-    pinnedByUserId: post.pinnedByUserId ?? null,
-    likes: post.likes,
-    tips: post.tips,
-    likedByAddresses: post.likedByAddresses,
-  }));
-};
-
 export const ForumProvider = ({ children }: { children: ReactNode }) => {
   const {
     users,
-    setUsers,
     topics,
-    setTopics,
     subTopics,
-    setSubTopics,
+    postCounts,
+    pendingStructureCount,
     posts,
     setPosts,
     currentUser,
+    publishingName,
     authenticatedAddress,
-    roleRegistry,
-    topicDirectoryIndex,
-    threadSearchIndexes,
-    setRoleRegistry,
-    setTopicDirectoryIndex,
-    setThreadSearchIndexes,
+    authority,
+    reloadAuthority,
+    reloadStructure,
     availableAuthNames,
     activeAuthName,
     setActiveAuthName,
     isAuthReady,
-    authMode,
     isAuthenticated,
     authenticate,
     loadError,
@@ -217,176 +88,60 @@ export const ForumProvider = ({ children }: { children: ReactNode }) => {
     loadStatus,
     retryLoadData,
   } = useForumDataQuery();
-  const {
-    createTopic,
-    reorderTopics,
-    reorderPinnedSubTopics,
-    createSubTopic,
-    updateTopicSettings,
-    updateSubTopicSettings,
-    toggleSubTopicSolved,
-    upsertRoleAssignment,
-    removeRoleAssignment,
-    createPost,
-    uploadPostImage,
-    uploadPostAttachment,
-    updatePost,
-    togglePostPin,
-    voteOnPoll,
-    closePoll,
-    deletePost,
-    likePost,
-    tipPost,
-  } = useForumCommands({
-    currentUser,
-    isAuthenticated,
-    authenticatedAddress,
-    roleRegistry,
-    topics,
-    subTopics,
-    posts,
-    setTopicDirectoryIndex,
-    setThreadSearchIndexes,
-    setRoleRegistry,
-    setUsers,
-    setTopics,
-    setSubTopics,
+  const { threadStates, reloadThread, loadThreadPosts } = useForumThreads({
+    rolesByName: authority.rolesByName,
     setPosts,
   });
-  const loadedThreadsRef = useRef<Set<string>>(new Set());
-  const isBackgroundSyncingRef = useRef(false);
-  const [isThreadPostsLoading, setIsThreadPostsLoading] = useState(false);
-  const threadLoadStateKey = `${authenticatedAddress ?? 'guest'}:${activeAuthName ?? currentUser.id}`;
+  const commands = useForumCommands({
+    currentUser,
+    publishingName,
+    authenticatedAddress,
+    authority,
+    posts,
+    reloadAuthority,
+    reloadStructure,
+    reloadThread,
+  });
+  const hasPreloadedRef = useRef(false);
 
-  const setCurrentUser = useCallback(
-    (name: string) => {
-      if (!name) {
-        return;
-      }
-      setActiveAuthName(name);
-    },
-    [setActiveAuthName]
-  );
+  // Open the most active threads ahead of time, once, when the app is idle.
+  useEffect(() => {
+    if (loadStatus !== 'ready' || hasPreloadedRef.current) {
+      return;
+    }
 
-  const loadThreadPosts = useCallback(
-    async (subTopicId: string): Promise<ForumMutationResult> => {
-      const normalizedId = subTopicId.trim();
-      if (!normalizedId) {
-        return { ok: false, error: 'Sub-topic id is required.' };
-      }
-
-      if (isThreadQuarantined(normalizedId)) {
-        return {
-          ok: false,
-          error:
-            'This thread is temporarily quarantined because its QDN data is missing.',
-        };
-      }
-
-      if (loadedThreadsRef.current.has(normalizedId)) {
-        return { ok: true };
-      }
-
-      const cached = threadPostCache.read(normalizedId);
-      const recentMutations = readRecentPostMutations(normalizedId);
-      if (cached?.posts.length) {
-        setPosts((current) => {
-          const merged = reconcilePostCollections(
-            current,
-            cached.posts,
-            recentMutations
-          );
-          threadPostCache.write(
-            normalizedId,
-            merged.filter((post) => post.subTopicId === normalizedId)
-          );
-          return merged;
+    const timeoutId = window.setTimeout(() => {
+      hasPreloadedRef.current = true;
+      [...subTopics]
+        .sort((a, b) => Date.parse(b.lastPostAt) - Date.parse(a.lastPostAt))
+        .slice(0, PRELOADED_THREAD_COUNT)
+        .forEach((subTopic) => {
+          void loadThreadPosts(subTopic.id);
         });
-        if (!cached.isStale) {
-          loadedThreadsRef.current.add(normalizedId);
-          return { ok: true };
-        }
-      }
-
-      setIsThreadPostsLoading(true);
-      try {
-        let loadedPosts: Post[] | null = null;
-
-        try {
-          const loadedThreadIndex = await loadThreadIndexCached(
-            normalizedId,
-            forumSearchIndexService.loadThreadIndex
-          );
-          if (loadedThreadIndex) {
-            setThreadSearchIndexes((current) => ({
-              ...current,
-              [normalizedId]: loadedThreadIndex,
-            }));
-            loadedPosts = postsFromThreadIndex(loadedThreadIndex);
-          }
-        } catch {
-          // Fall back to direct QDN post loading when the thread index is unavailable.
-        }
-
-        if (!loadedPosts) {
-          loadedPosts = await forumQdnService.loadPostsBySubTopic(normalizedId);
-        }
-
-        setPosts((current) => {
-          const merged = reconcilePostCollections(
-            current,
-            loadedPosts,
-            recentMutations
-          );
-          threadPostCache.write(
-            normalizedId,
-            merged.filter((post) => post.subTopicId === normalizedId)
-          );
-          return merged;
-        });
-        clearThreadQuarantine(normalizedId);
-        loadedThreadsRef.current.add(normalizedId);
-        return { ok: true };
-      } catch (error) {
-        if (cached?.posts.length) {
-          loadedThreadsRef.current.add(normalizedId);
-          return { ok: true };
-        }
-
-        quarantineThread(normalizedId);
-
-        return {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to load thread posts.',
-        };
-      } finally {
-        setIsThreadPostsLoading(false);
-      }
-    },
-    [setPosts, setThreadSearchIndexes]
-  );
+    }, 3000);
+    return () => {
+      window.clearTimeout(timeoutId);
+    };
+  }, [loadStatus, loadThreadPosts, subTopics]);
 
   const dataValue = useMemo<ForumDataContextValue>(
     () => ({
       users,
       currentUser,
       authenticatedAddress,
-      roleRegistry,
+      roleRegistry: authority.registry,
+      rolesByName: authority.rolesByName,
+      areRolesCurrent: authority.isCurrent,
       availableAuthNames,
       activeAuthName,
-      topicDirectoryIndex,
-      threadSearchIndexes,
       topics,
       subTopics,
+      postCounts,
+      pendingStructureCount,
       posts,
-      authMode,
+      threadStates,
       isAuthenticated,
       isAuthReady,
-      canSwitchUser: availableAuthNames.length > 1,
-      isThreadPostsLoading,
       loadError,
       isRetrying,
       loadingStage,
@@ -396,18 +151,17 @@ export const ForumProvider = ({ children }: { children: ReactNode }) => {
       users,
       currentUser,
       authenticatedAddress,
-      roleRegistry,
-      topicDirectoryIndex,
-      threadSearchIndexes,
+      authority,
       availableAuthNames,
       activeAuthName,
       topics,
       subTopics,
+      postCounts,
+      pendingStructureCount,
       posts,
-      authMode,
+      threadStates,
       isAuthenticated,
       isAuthReady,
-      isThreadPostsLoading,
       loadError,
       isRetrying,
       loadingStage,
@@ -417,159 +171,14 @@ export const ForumProvider = ({ children }: { children: ReactNode }) => {
 
   const actionsValue = useMemo<ForumActionsContextValue>(
     () => ({
+      ...commands,
       authenticate,
-      setCurrentUser,
+      setCurrentUser: setActiveAuthName,
       retryLoadData,
-      createTopic,
-      reorderTopics,
-      reorderPinnedSubTopics,
-      createSubTopic,
-      updateTopicSettings,
-      updateSubTopicSettings,
-      toggleSubTopicSolved,
-      upsertRoleAssignment,
-      removeRoleAssignment,
-      createPost,
-      uploadPostImage,
-      uploadPostAttachment,
-      updatePost,
-      togglePostPin,
-      voteOnPoll,
-      closePoll,
-      deletePost,
-      likePost,
-      tipPost,
       loadThreadPosts,
     }),
-    [
-      authenticate,
-      setCurrentUser,
-      retryLoadData,
-      createTopic,
-      reorderTopics,
-      reorderPinnedSubTopics,
-      createSubTopic,
-      updateTopicSettings,
-      updateSubTopicSettings,
-      toggleSubTopicSolved,
-      upsertRoleAssignment,
-      removeRoleAssignment,
-      createPost,
-      uploadPostImage,
-      uploadPostAttachment,
-      updatePost,
-      togglePostPin,
-      voteOnPoll,
-      closePoll,
-      deletePost,
-      likePost,
-      tipPost,
-      loadThreadPosts,
-    ]
+    [authenticate, commands, loadThreadPosts, retryLoadData, setActiveAuthName]
   );
-
-  useEffect(() => {
-    loadedThreadsRef.current.clear();
-  }, [threadLoadStateKey]);
-
-  useEffect(() => {
-    if (posts.length === 0) {
-      loadedThreadsRef.current.clear();
-    }
-  }, [posts.length, subTopics.length]);
-
-  useEffect(() => {
-    if (!isAuthReady || !isAuthenticated || subTopics.length === 0) {
-      return;
-    }
-
-    const runBackgroundSync = async () => {
-      if (isBackgroundSyncingRef.current) {
-        return;
-      }
-
-      isBackgroundSyncingRef.current = true;
-      try {
-        const recentFromCache = threadPostCache.listRecentSubTopicIds(2);
-        const recentActiveSubTopics = [...subTopics]
-          .sort(
-            (a, b) =>
-              new Date(b.lastPostAt).getTime() -
-              new Date(a.lastPostAt).getTime()
-          )
-          .slice(0, 2)
-          .map((subTopic) => subTopic.id);
-
-        const targets = Array.from(
-          new Set([...recentFromCache, ...recentActiveSubTopics])
-        );
-
-        for (const subTopicId of targets) {
-          const cached = threadPostCache.read(subTopicId);
-          if (
-            loadedThreadsRef.current.has(subTopicId) ||
-            isThreadQuarantined(subTopicId) ||
-            (cached && !cached.isStale)
-          ) {
-            continue;
-          }
-
-          try {
-            const threadIndex = await loadThreadIndexCached(
-              subTopicId,
-              forumSearchIndexService.loadThreadIndex
-            );
-            if (!threadIndex) {
-              continue;
-            }
-
-            threadPostCache.write(
-              subTopicId,
-              postsFromThreadIndex(threadIndex)
-            );
-            writeThreadIndexCache(subTopicId, threadIndex);
-            clearThreadQuarantine(subTopicId);
-          } catch {
-            quarantineThread(subTopicId);
-          }
-        }
-      } finally {
-        isBackgroundSyncingRef.current = false;
-      }
-    };
-
-    const maybeWindow = window as Window & {
-      requestIdleCallback?: (
-        callback: IdleRequestCallback,
-        options?: IdleRequestOptions
-      ) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-
-    if (typeof maybeWindow.requestIdleCallback === 'function') {
-      const requestIdle = maybeWindow.requestIdleCallback;
-      const idleId = requestIdle(
-        () => {
-          void runBackgroundSync();
-        },
-        { timeout: 10_000 }
-      );
-
-      return () => {
-        if (typeof maybeWindow.cancelIdleCallback === 'function') {
-          maybeWindow.cancelIdleCallback(idleId);
-        }
-      };
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      void runBackgroundSync();
-    }, 10_000);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [isAuthReady, isAuthenticated, subTopics]);
 
   return (
     <ForumDataContext.Provider value={dataValue}>

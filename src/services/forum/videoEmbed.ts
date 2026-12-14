@@ -201,10 +201,6 @@ export const extractQdnVideoTags = (value: string): ParsedQdnVideoTag[] => {
   return found;
 };
 
-export const stripQdnVideoTags = (value: string) => {
-  return value.replace(QDN_VIDEO_TAG_PATTERN, '');
-};
-
 const parseFetchedJson = (value: unknown): unknown => {
   if (!value) {
     return null;

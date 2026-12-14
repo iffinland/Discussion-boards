@@ -10,27 +10,20 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import HighlightedText from '../components/common/HighlightedText';
+import PublicContentNotice from '../components/common/PublicContentNotice';
 import { useForumActions, useForumData } from '../hooks/useForumData';
 import { canAccessSubTopic } from '../services/forum/forumAccess';
-import { isThreadQuarantined } from '../services/forum/threadLoadQuarantine';
 import {
   buildForumStructureSearchIndex,
   createSearchHaystack,
   searchForumStructure,
   tokenizeSearchQuery,
 } from '../services/forum/forumSearch';
-import { mapWithConcurrency } from '../services/qdn/qdnReadiness';
-import {
-  forumSearchIndexService,
-  type ThreadSearchSnapshot,
-} from '../services/qdn/forumSearchIndexService';
-import { loadThreadIndexCached } from '../services/qdn/threadIndexCache';
 import {
   buildQortalShareLink,
   copyToClipboard,
 } from '../services/qortal/share';
 import { getAccountNames } from '../services/qortal/walletService';
-import { perfDebugTimeStart } from '../services/perf/perfDebug';
 import type { SubTopic, Topic, TopicAccess } from '../types';
 
 const parseAddressInput = (value: string) =>
@@ -102,11 +95,15 @@ type DisplayTopic = Topic & {
 
 const TOPIC_DESCRIPTION_MAX_LENGTH = 250;
 const ACTIVE_SUBTOPIC_LIMIT = 5;
-const SEARCH_THREAD_INDEX_MAX_CANDIDATES = 18;
-const SEARCH_THREAD_INDEX_INITIAL_BATCH_SIZE = 6;
-const SEARCH_THREAD_INDEX_BATCH_SIZE = 4;
-const SEARCH_THREAD_INDEX_DEBOUNCE_MS = 250;
+const SEARCH_THREAD_LIMIT = 18;
+const SEARCH_THREAD_BATCH_SIZE = 4;
+const SEARCH_DEBOUNCE_MS = 250;
 const ROLE_NAME_BATCH_SIZE = 6;
+const ASSIGNABLE_ROLE_OPTIONS = [
+  { value: 'SuperAdmin', label: 'Super Admin' },
+  { value: 'Admin', label: 'Admin' },
+  { value: 'Moderator', label: 'Moderator' },
+] as const;
 const roleLabelByType: Record<'SuperAdmin' | 'Admin' | 'Moderator', string> = {
   SuperAdmin: 'Super Admin',
   Admin: 'Admin',
@@ -152,7 +149,9 @@ const Home = ({ searchQuery }: HomeProps) => {
     topics,
     subTopics,
     posts,
-    threadSearchIndexes,
+    threadStates,
+    pendingStructureCount,
+    areRolesCurrent,
     isAuthReady,
     loadError,
     isRetrying,
@@ -166,6 +165,7 @@ const Home = ({ searchQuery }: HomeProps) => {
     upsertRoleAssignment,
     removeRoleAssignment,
     retryLoadData,
+    loadThreadPosts,
   } = useForumActions();
   const [openCreatePanel, setOpenCreatePanel] = useState(false);
   const [topicTitle, setTopicTitle] = useState('');
@@ -203,12 +203,6 @@ const Home = ({ searchQuery }: HomeProps) => {
   const [activeTopicsNowMs, setActiveTopicsNowMs] = useState<number>(() =>
     Date.now()
   );
-  const [searchThreadIndexes, setSearchThreadIndexes] = useState<
-    Record<string, ThreadSearchSnapshot>
-  >({});
-  const [searchThreadIndexFailures, setSearchThreadIndexFailures] = useState<
-    Record<string, true>
-  >({});
   const requestedRoleNameAddressesRef = useRef<Set<string>>(new Set());
 
   const isAdmin =
@@ -217,29 +211,8 @@ const Home = ({ searchQuery }: HomeProps) => {
     currentUser.role === 'SysOp';
   const isSysOp = currentUser.role === 'SysOp';
   const isSuperAdmin = currentUser.role === 'SuperAdmin';
-  const canManageRoles =
-    currentUser.role === 'SysOp' ||
-    currentUser.role === 'SuperAdmin' ||
-    currentUser.role === 'Admin';
+  const canManageRoles = isSysOp;
   const canCreateMainTopics = isAdmin;
-  const assignableRoleOptions = useMemo(() => {
-    if (isSysOp) {
-      return [
-        { value: 'SuperAdmin' as const, label: 'Super Admin' },
-        { value: 'Admin' as const, label: 'Admin' },
-        { value: 'Moderator' as const, label: 'Moderator' },
-      ];
-    }
-
-    if (isSuperAdmin) {
-      return [
-        { value: 'Admin' as const, label: 'Admin' },
-        { value: 'Moderator' as const, label: 'Moderator' },
-      ];
-    }
-
-    return [{ value: 'Moderator' as const, label: 'Moderator' }];
-  }, [isSuperAdmin, isSysOp]);
   const canModerate = currentUser.role !== 'Member';
   const normalizedSearchQuery = searchQuery.trim();
   const hasActiveSearch = normalizedSearchQuery.length > 0;
@@ -249,7 +222,7 @@ const Home = ({ searchQuery }: HomeProps) => {
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const normalizedDeferredSearchQuery = deferredSearchQuery.trim();
   const hasDeferredActiveSearch = normalizedDeferredSearchQuery.length > 0;
-  const requestedSearchThreadIndexesRef = useRef<Set<string>>(new Set());
+  const requestedSearchThreadsRef = useRef<Set<string>>(new Set());
 
   const topicQueryParam = searchParams.get('topic');
   useEffect(() => {
@@ -298,14 +271,6 @@ const Home = ({ searchQuery }: HomeProps) => {
     return grouped;
   }, [visibleSubTopics]);
 
-  const searchableThreadIndexes = useMemo(
-    () => ({
-      ...searchThreadIndexes,
-      ...threadSearchIndexes,
-    }),
-    [searchThreadIndexes, threadSearchIndexes]
-  );
-
   const structureTopics = useMemo(
     () =>
       visibleTopics.map((topic) => ({
@@ -324,7 +289,7 @@ const Home = ({ searchQuery }: HomeProps) => {
       searchForumStructure(structureSearchIndex, structureTopics, searchQuery),
     [searchQuery, structureSearchIndex, structureTopics]
   );
-  const searchThreadIndexCandidateIds = useMemo(() => {
+  const searchCandidateIds = useMemo(() => {
     if (!hasDeferredActiveSearch) {
       return [];
     }
@@ -355,152 +320,36 @@ const Home = ({ searchQuery }: HomeProps) => {
       pushSubTopicId(subTopic.id);
     });
 
-    return prioritizedIds.slice(0, SEARCH_THREAD_INDEX_MAX_CANDIDATES);
+    return prioritizedIds.slice(0, SEARCH_THREAD_LIMIT);
   }, [hasDeferredActiveSearch, structureSearchResult.topics, visibleSubTopics]);
 
+  // Post texts are searched in the threads themselves, so read the likely ones.
   useEffect(() => {
-    if (
-      !hasDeferredActiveSearch ||
-      searchThreadIndexCandidateIds.length === 0
-    ) {
-      return;
-    }
-
-    const missingSubTopicIds = searchThreadIndexCandidateIds.filter(
-      (subTopicId) =>
-        !isThreadQuarantined(subTopicId) &&
-        !searchableThreadIndexes[subTopicId] &&
-        !searchThreadIndexFailures[subTopicId] &&
-        !requestedSearchThreadIndexesRef.current.has(subTopicId)
-    );
-
-    if (missingSubTopicIds.length === 0) {
+    if (searchCandidateIds.length === 0) {
       return;
     }
 
     let active = true;
-    missingSubTopicIds.forEach((subTopicId) => {
-      requestedSearchThreadIndexesRef.current.add(subTopicId);
-    });
-
-    const maybeWindow = window as Window & {
-      requestIdleCallback?: (
-        callback: IdleRequestCallback,
-        options?: IdleRequestOptions
-      ) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-
-    const loadBatch = async (subTopicIds: string[]) => {
-      const resolved = await mapWithConcurrency(
-        subTopicIds,
-        async (subTopicId) => {
-          try {
-            const snapshot = await loadThreadIndexCached(
-              subTopicId,
-              forumSearchIndexService.loadThreadIndex
-            );
-            return [subTopicId, snapshot] as const;
-          } catch {
-            return [subTopicId, null] as const;
-          }
-        },
-        2
+    const timeoutId = window.setTimeout(async () => {
+      const missing = searchCandidateIds.filter(
+        (id) =>
+          !threadStates[id]?.isLoaded &&
+          !requestedSearchThreadsRef.current.has(id)
       );
-
-      if (!active) {
-        return;
+      while (active && missing.length > 0) {
+        const batch = missing.splice(0, SEARCH_THREAD_BATCH_SIZE);
+        batch.forEach((id) => requestedSearchThreadsRef.current.add(id));
+        await Promise.all(batch.map((id) => loadThreadPosts(id)));
       }
-
-      const nextIndexes: Record<string, ThreadSearchSnapshot> = {};
-      const failedSubTopicIds: string[] = [];
-
-      resolved.forEach(([subTopicId, snapshot]) => {
-        if (!snapshot) {
-          failedSubTopicIds.push(subTopicId);
-          return;
-        }
-
-        nextIndexes[subTopicId] = snapshot;
-      });
-
-      if (Object.keys(nextIndexes).length > 0) {
-        setSearchThreadIndexes((current) => ({
-          ...current,
-          ...nextIndexes,
-        }));
-      }
-
-      if (failedSubTopicIds.length > 0) {
-        setSearchThreadIndexFailures((current) => ({
-          ...current,
-          ...Object.fromEntries(failedSubTopicIds.map((id) => [id, true])),
-        }));
-      }
-    };
-
-    const loadMissingThreadIndexes = async () => {
-      const endTiming = perfDebugTimeStart('home-search-thread-index-load', {
-        queryLength: normalizedDeferredSearchQuery.length,
-        candidateCount: searchThreadIndexCandidateIds.length,
-        subTopicCount: missingSubTopicIds.length,
-      });
-      await new Promise<void>((resolve) => {
-        window.setTimeout(resolve, SEARCH_THREAD_INDEX_DEBOUNCE_MS);
-      });
-
-      if (!active) {
-        return;
-      }
-
-      await loadBatch(
-        missingSubTopicIds.slice(0, SEARCH_THREAD_INDEX_INITIAL_BATCH_SIZE)
-      );
-
-      for (
-        let startIndex = SEARCH_THREAD_INDEX_INITIAL_BATCH_SIZE;
-        startIndex < missingSubTopicIds.length && active;
-        startIndex += SEARCH_THREAD_INDEX_BATCH_SIZE
-      ) {
-        await new Promise<void>((resolve) => {
-          if (typeof maybeWindow.requestIdleCallback === 'function') {
-            maybeWindow.requestIdleCallback(() => resolve(), { timeout: 1500 });
-            return;
-          }
-
-          window.setTimeout(resolve, 150);
-        });
-
-        if (!active) {
-          return;
-        }
-
-        await loadBatch(
-          missingSubTopicIds.slice(
-            startIndex,
-            startIndex + SEARCH_THREAD_INDEX_BATCH_SIZE
-          )
-        );
-      }
-
-      endTiming({
-        queryLength: normalizedDeferredSearchQuery.length,
-        loadedSubTopicCount: missingSubTopicIds.length,
-      });
-    };
-
-    void loadMissingThreadIndexes();
+    }, SEARCH_DEBOUNCE_MS);
 
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
     };
-  }, [
-    hasDeferredActiveSearch,
-    normalizedDeferredSearchQuery.length,
-    searchThreadIndexCandidateIds,
-    searchableThreadIndexes,
-    searchThreadIndexFailures,
-  ]);
+    // Loading changes `threadStates`; the search must not restart because of it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadThreadPosts, searchCandidateIds]);
 
   const postMatchCountBySubTopicId = useMemo(() => {
     if (!hasActiveSearch) {
@@ -523,7 +372,6 @@ const Home = ({ searchQuery }: HomeProps) => {
     };
 
     const counts: Record<string, number> = {};
-    const seenPostIds = new Set<string>();
 
     posts.forEach((post) => {
       if (!matches(post.content, post.authorUserId)) {
@@ -531,28 +379,10 @@ const Home = ({ searchQuery }: HomeProps) => {
       }
 
       counts[post.subTopicId] = (counts[post.subTopicId] ?? 0) + 1;
-      seenPostIds.add(post.id);
     });
 
-    Object.entries(searchableThreadIndexes).forEach(
-      ([subTopicId, snapshot]) => {
-        snapshot.posts.forEach((post) => {
-          if (seenPostIds.has(post.postId)) {
-            return;
-          }
-
-          if (!matches(post.content, post.authorUserId)) {
-            return;
-          }
-
-          counts[subTopicId] = (counts[subTopicId] ?? 0) + 1;
-          seenPostIds.add(post.postId);
-        });
-      }
-    );
-
     return counts;
-  }, [hasActiveSearch, posts, searchQuery, searchableThreadIndexes, users]);
+  }, [hasActiveSearch, posts, searchQuery, users]);
 
   const filteredTopics = useMemo<DisplayTopic[]>(() => {
     if (!hasActiveSearch) {
@@ -667,12 +497,6 @@ const Home = ({ searchQuery }: HomeProps) => {
     posts.forEach((post) => {
       trackLatest(post.subTopicId, post.authorUserId, post.createdAt);
     });
-    Object.entries(threadSearchIndexes).forEach(([subTopicId, snapshot]) => {
-      snapshot.posts.forEach((post) => {
-        trackLatest(subTopicId, post.authorUserId, post.createdAt);
-      });
-    });
-
     const toTimestamp = (value: string) => {
       const timestamp = new Date(value).getTime();
       return Number.isFinite(timestamp) ? timestamp : 0;
@@ -723,7 +547,6 @@ const Home = ({ searchQuery }: HomeProps) => {
     currentUser,
     posts,
     subTopics,
-    threadSearchIndexes,
     users,
   ]);
 
@@ -933,7 +756,7 @@ const Home = ({ searchQuery }: HomeProps) => {
 
     setManagementFeedback(
       result.ok
-        ? 'Main topic order updated.'
+        ? (result.warning ?? 'Main topic order updated.')
         : (result.error ?? 'Unable to reorder main topics.')
     );
     handleTopicDragEnd();
@@ -1043,14 +866,6 @@ const Home = ({ searchQuery }: HomeProps) => {
         : (result.error ?? 'Unable to remove forum role.')
     );
   };
-
-  useEffect(() => {
-    if (assignableRoleOptions.some((option) => option.value === roleType)) {
-      return;
-    }
-
-    setRoleType(assignableRoleOptions[0]?.value ?? 'Moderator');
-  }, [assignableRoleOptions, roleType]);
 
   if (!isAuthReady && topics.length === 0 && subTopics.length === 0) {
     return (
@@ -1231,6 +1046,16 @@ const Home = ({ searchQuery }: HomeProps) => {
 
   return (
     <div className="space-y-6">
+      {pendingStructureCount > 0 || !areRolesCurrent ? (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          {pendingStructureCount > 0
+            ? `${pendingStructureCount} topics or sub-topics are still being downloaded to this node and will appear when ready. `
+            : ''}
+          {areRolesCurrent
+            ? ''
+            : 'The forum role list could not be read yet, so some topics or moderation may be missing.'}
+        </p>
+      ) : null}
       <section className="forum-card-accent p-5">
         <h2 className="text-brand-accent text-base font-semibold">
           Active Topics
@@ -1493,6 +1318,9 @@ const Home = ({ searchQuery }: HomeProps) => {
                     </option>
                   ))}
                 </select>
+                {managedTopicVisibility === 'hidden' ? (
+                  <PublicContentNotice />
+                ) : null}
                 {managedTopicAccess === 'custom' ? (
                   <textarea
                     value={managedTopicAllowedAddresses}
@@ -1555,6 +1383,13 @@ const Home = ({ searchQuery }: HomeProps) => {
               </p>
             </div>
 
+            {areRolesCurrent ? null : (
+              <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                The current role list could not be read from QDN yet. Roles
+                cannot be changed until it has been read.
+              </p>
+            )}
+
             <form className="mt-4 space-y-2" onSubmit={handleUpsertRole}>
               <input
                 value={roleAddress}
@@ -1571,7 +1406,7 @@ const Home = ({ searchQuery }: HomeProps) => {
                 }
                 className="bg-surface-card text-ui-strong w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
               >
-                {assignableRoleOptions.map((option) => (
+                {ASSIGNABLE_ROLE_OPTIONS.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
@@ -1579,6 +1414,7 @@ const Home = ({ searchQuery }: HomeProps) => {
               </select>
               <button
                 type="submit"
+                disabled={!areRolesCurrent}
                 className="bg-brand-primary-solid rounded-md px-3 py-2 text-xs font-semibold text-slate-900"
               >
                 Save Role
@@ -1597,15 +1433,13 @@ const Home = ({ searchQuery }: HomeProps) => {
                       className="bg-surface-card border-brand-primary flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                     >
                       {renderRoleIdentity(address)}
-                      {isSysOp ? (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRole(address)}
-                          className="text-brand-accent-strong text-xs font-semibold"
-                        >
-                          Remove
-                        </button>
-                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRole(address)}
+                        className="text-brand-accent-strong text-xs font-semibold"
+                      >
+                        Remove
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -1623,7 +1457,6 @@ const Home = ({ searchQuery }: HomeProps) => {
                       <button
                         type="button"
                         onClick={() => handleRemoveRole(address)}
-                        disabled={currentUser.role === 'Admin'}
                         className="text-brand-accent-strong text-xs font-semibold"
                       >
                         Remove

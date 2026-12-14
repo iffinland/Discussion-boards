@@ -11,7 +11,6 @@ import { useForumActions, useForumData } from '../../hooks/useForumData';
 import {
   followName,
   FORUM_FOLLOW_NAME,
-  isNameFollowed,
 } from '../../services/qortal/followService';
 
 type ThemeMode = 'light-cyan' | 'dark-cyan';
@@ -95,7 +94,6 @@ const Header = ({ themeMode, onToggleTheme }: HeaderProps) => {
   const [highlightedNameIndex, setHighlightedNameIndex] = useState(0);
   const [isAvatarVisible, setIsAvatarVisible] = useState(true);
   const [isFollowed, setIsFollowed] = useState(false);
-  const [isFollowChecking, setIsFollowChecking] = useState(true);
   const [isFollowing, setIsFollowing] = useState(false);
   const [followFeedback, setFollowFeedback] = useState<string | null>(null);
   const nameMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -111,38 +109,6 @@ const Header = ({ themeMode, onToggleTheme }: HeaderProps) => {
   useEffect(() => {
     setIsAvatarVisible(true);
   }, [currentUser.avatarUrl]);
-
-  useEffect(() => {
-    let active = true;
-    setIsFollowChecking(true);
-    setFollowFeedback(null);
-
-    void isNameFollowed(FORUM_FOLLOW_NAME)
-      .then((followed) => {
-        if (!active) {
-          return;
-        }
-
-        setIsFollowed(followed);
-      })
-      .catch(() => {
-        if (!active) {
-          return;
-        }
-
-        setIsFollowed(false);
-        setFollowFeedback('Follow status unavailable.');
-      })
-      .finally(() => {
-        if (active) {
-          setIsFollowChecking(false);
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     const closeIfOutside = (event: MouseEvent) => {
@@ -407,16 +373,14 @@ const Header = ({ themeMode, onToggleTheme }: HeaderProps) => {
             <button
               type="button"
               onClick={() => void handleFollowForum()}
-              disabled={isFollowed || isFollowChecking || isFollowing}
+              disabled={isFollowed || isFollowing}
               className="forum-pill-accent text-brand-accent-strong rounded-md px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {isFollowChecking
-                ? 'Checking...'
-                : isFollowing
-                  ? 'Following...'
-                  : isFollowed
-                    ? 'Following'
-                    : 'Follow'}
+              {isFollowing
+                ? 'Following...'
+                : isFollowed
+                  ? 'Following'
+                  : 'Follow'}
             </button>
             <span className="group relative inline-flex">
               <button

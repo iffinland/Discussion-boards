@@ -13,7 +13,7 @@ const parseListItems = (value: unknown) => {
   return value.filter((item): item is string => typeof item === 'string');
 };
 
-export const getFollowedNames = async () => {
+const getFollowedNames = async () => {
   const response = await requestQortal<unknown>({
     action: 'GET_LIST_ITEMS',
     list_name: FOLLOWED_NAMES_LIST,
@@ -22,7 +22,7 @@ export const getFollowedNames = async () => {
   return parseListItems(response);
 };
 
-export const isNameFollowed = async (name: string) => {
+const isNameFollowed = async (name: string) => {
   const followedNames = await getFollowedNames();
   const normalizedTarget = normalizeName(name);
   return followedNames.some(
