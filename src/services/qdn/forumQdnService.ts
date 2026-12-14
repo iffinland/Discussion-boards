@@ -8,6 +8,7 @@ import {
   LEGACY_POST_PREFIX,
   POST_PREFIX,
   SUBTOPIC_PREFIX,
+  THREAD_INDEX_PREFIX,
   TOPIC_PREFIX,
   toPostIdentifier,
   toThreadPartition,
@@ -26,6 +27,7 @@ import {
   resolveTopic,
   summarizeActivity,
   findCreator,
+  readIndexLikes,
   type Resolution,
   type ThreadActivity,
 } from '../forum/forumResolver';
@@ -89,6 +91,30 @@ export type ForumThread = {
   posts: Post[];
   pendingCount: number;
   isIncomplete: boolean;
+  /** Everything needed to write a complete thread index has been read. */
+  canPublishIndex: boolean;
+};
+
+const INDEX_LIKES_TIMEOUT_MS = 4000;
+
+/** Older likes are an extra, so they may not hold up the posts for long. */
+const loadIndexLikes = async (
+  subTopicId: string
+): Promise<Awaited<ReturnType<typeof readIndexLikes>>> => {
+  const load = async () => {
+    const identifier = `${THREAD_INDEX_PREFIX}${subTopicId}`;
+    const resources = (await listForumResources(identifier)).filter(
+      (resource) => resource.identifier === identifier
+    );
+    return readIndexLikes(resources, readForumRecord, addressOf);
+  };
+  const unread = { likeKeys: new Map<string, string[]>(), isIncomplete: true };
+  return Promise.race([
+    load().catch(() => unread),
+    new Promise<typeof unread>((resolve) => {
+      setTimeout(resolve, INDEX_LIKES_TIMEOUT_MS, unread);
+    }),
+  ]);
 };
 
 const addressOf = async (name: string) => {
@@ -304,7 +330,8 @@ export const forumQdnService = {
     subTopicId: string,
     roles: RolesByName
   ): Promise<ForumThread> {
-    const lists = await Promise.all([
+    const [indexLikes, ...lists] = await Promise.all([
+      loadIndexLikes(subTopicId),
       listForumResources(`${POST_PREFIX}${toThreadPartition(subTopicId)}-`),
       listForumResources(LEGACY_POST_PREFIX),
     ]);
@@ -320,7 +347,8 @@ export const forumQdnService = {
           resources,
           roles,
           readForumRecord,
-          addressOf
+          addressOf,
+          indexLikes.likeKeys.get(postId)
         )),
       })
     );
@@ -329,10 +357,12 @@ export const forumQdnService = {
       entry.item ? entry.item.subTopicId === subTopicId : !entry.isLegacyOnly
     );
 
+    const isIncomplete = entries.some((entry) => entry.isIncomplete);
     return {
       posts: relevant.flatMap((entry) => (entry.item ? [entry.item] : [])),
       pendingCount: relevant.filter((entry) => entry.isPending).length,
-      isIncomplete: entries.some((entry) => entry.isIncomplete),
+      isIncomplete,
+      canPublishIndex: !isIncomplete && !indexLikes.isIncomplete,
     };
   },
 

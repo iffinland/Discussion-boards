@@ -273,7 +273,9 @@ const isPost = (value: unknown): value is Post => {
     typeof value.id === 'string' &&
     typeof value.subTopicId === 'string' &&
     typeof value.authorUserId === 'string' &&
-    (typeof value.parentPostId === 'string' || value.parentPostId === null) &&
+    (typeof value.parentPostId === 'string' ||
+      value.parentPostId === null ||
+      value.parentPostId === undefined) &&
     typeof value.content === 'string' &&
     (Array.isArray(value.attachments) || value.attachments === undefined) &&
     typeof value.createdAt === 'string' &&
@@ -350,6 +352,8 @@ export const parsePostPayload = (raw: unknown): PostPayload | null => {
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
     post: {
       ...raw.post,
+      // The earliest posts were published without this field.
+      parentPostId: raw.post.parentPostId ?? null,
       attachments: sanitizePostAttachments(raw.post.attachments),
       poll: sanitizePostPoll(raw.post.poll),
       updatedAt:
@@ -374,6 +378,21 @@ export const parsePostPayload = (raw: unknown): PostPayload | null => {
       likedByAddresses: sanitizeAddressList(raw.post.likedByAddresses),
     },
   };
+};
+
+/** The likes listed in a published thread index. */
+export const parseThreadIndexLikes = (raw: unknown) => {
+  if (!isObject(raw) || !isObject(raw.snapshot)) {
+    return [];
+  }
+
+  const posts = Array.isArray(raw.snapshot.posts) ? raw.snapshot.posts : [];
+  return posts.filter(isObject).flatMap((post) => {
+    const likedBy = sanitizeAddressList(post.likedByAddresses);
+    return typeof post.postId === 'string' && likedBy.length > 0
+      ? [{ postId: post.postId, likedBy }]
+      : [];
+  });
 };
 
 /** Another app can withdraw a resource by overwriting it with this marker. */

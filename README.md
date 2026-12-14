@@ -8,7 +8,7 @@ and Qortal-native authentication through `qapp-core`.
 
 - Loads forum structure from QDN resources.
 - Loads thread posts on demand instead of pulling the full post set on first render.
-- Uses persistent thread search indexes and local cache to reduce repeated QDN reads.
+- Shows only what can be traced to its QDN publisher (see [Trust model](#trust-model)).
 - Supports forum roles backed by a QDN role registry.
 - Runs inside the Qortal environment with relative asset paths and QDN readiness handling.
 
@@ -30,7 +30,7 @@ src/
   features/forum/      Forum feature hooks and feature-level components
   hooks/               Small app-facing hooks
   pages/               Route-level screens
-  services/forum/      Search, rich text, cache, and ID helpers
+  services/forum/      Verification, roles, rich text, search, and ID helpers
   services/qdn/        QDN reads, writes, readiness, indexes, and roles
   services/qortal/     Qortal bridge and wallet helpers
 ```
@@ -40,7 +40,7 @@ src/
 - Vite build base is set to `./` for Qortal compatibility.
 - Static assets must stay relative-path friendly.
 - QDN resources are treated as asynchronous and may require readiness polling.
-- Thread content should prefer thread-scoped indexes and caches before broader fallback scans.
+- Indexes are hints only. They never decide what is shown.
 
 ## Environment variables
 
@@ -76,6 +76,12 @@ Run a TypeScript build check:
 npx tsc -b
 ```
 
+Run the tests:
+
+```bash
+npm test
+```
+
 Create a production build:
 
 ```bash
@@ -86,22 +92,30 @@ npm run build
 
 - `npm run backup:workspace`
 - `npm run restore:workspace`
-- `npm run test:richtext`
 
 The backup and restore flow is documented in
 [scripts/BACKUP-RESTORE.md](/home/iffiolen/VS-Code-Projects/REACT-PROJECTS/Qortal_Discussions_Boards/discussion-boards-2026/scripts/BACKUP-RESTORE.md).
 
+## Trust model
+
+Anyone can publish any QDN identifier under their own name and write anything into the document.
+Only the publisher name and the times reported by the node are reliable, so the app works like this:
+
+- The author of an item is the publisher whose name matches the hash in the item id.
+- Post text comes only from its author. Admins can also change topics and sub-topics.
+- A post is deleted by a delete marker from its author or from an Admin, Super Admin, or SysOp.
+- Moderators can lock and solve sub-topics, pin posts, and close polls.
+- Anyone else's copy of a post counts only for their own like, vote, or tip.
+- Roles come only from the registry published by the primary SysOp. Only the SysOp can change it.
+- A change is always applied to the newest published version, which is read again before publishing.
+
+Access limits and hidden topics only affect what the app shows. Everything on QDN is public.
+
 ## Current architecture notes
 
-- `ForumProvider` owns forum data loading, thread loading, and cache warming.
-- `forumSearchIndexService` provides persistent topic and thread indexes.
-- `forumQdnService` handles QDN publish/read flows for topics, sub-topics, posts, and images.
-- `forumRolesService` resolves the forum role registry from trusted QDN resources.
-
-## Verification status
-
-At the time of the latest verification pass:
-
-- `npm run lint` passes
-- `npx tsc -b` passes
-- `npm run build` should be used as the final production verification step before release
+- `ForumProvider` connects loading (`useForumDataQuery`, `useForumThreads`) and writing (`useForumCommands`).
+- `forumResolver` turns the published copies of an item into the one that is shown.
+- `forumRecords` lists and reads documents, and keeps new publications until the node lists them.
+- `forumQdnService` loads the forum and threads, and builds the documents to publish.
+- `forumSearchIndexService` writes the indexes read by versions before 1.2.0.
+- `forumRolesService` reads and publishes the forum role registry.

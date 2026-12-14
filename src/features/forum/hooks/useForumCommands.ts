@@ -370,7 +370,7 @@ export const useForumCommands = ({
       const nextPosts = mergeById(current.posts, [post]).filter(
         (item) => status === 'active' || item.id !== post.id
       );
-      const indexes = current.isIncomplete
+      const indexes = !current.canPublishIndex
         ? []
         : [
             forumSearchIndexService.buildThreadIndexPublishResource(

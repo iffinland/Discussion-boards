@@ -12,6 +12,7 @@ import {
   isWithdrawnPayload,
   parsePostPayload,
   parseSubTopicPayload,
+  parseThreadIndexLikes,
   parseTopicPayload,
 } from './forumPayloads';
 import {
@@ -36,6 +37,8 @@ import {
 export type ReadRecord = (
   resource: ForumResource
 ) => Promise<ForumRecordResult>;
+
+export type AddressOf = (name: string) => Promise<string | null>;
 
 export type Resolution<T> = {
   item: T | null;
@@ -296,6 +299,7 @@ export const resolveSubTopic = async (
   return resolved(subTopic, base.isIncomplete || moderation.isIncomplete);
 };
 
+/** A like is stored as the wallet address, or as the name without one. */
 const likeKeysOf = (name: string, address: string | null) => [
   ...(address ? [`addr:${address.toLowerCase()}`] : []),
   `user:${name.toLowerCase()}`,
@@ -313,7 +317,8 @@ export const resolvePost = async (
   resources: ForumResource[],
   roles: RolesByName,
   read: ReadRecord,
-  addressOf: (name: string) => Promise<string | null>
+  addressOf: AddressOf,
+  indexLikeKeys: string[] = []
 ): Promise<Resolution<Post>> => {
   const creator = findCreator(postId, resources);
   // Without the author's own document there is nothing to verify.
@@ -370,7 +375,7 @@ export const resolvePost = async (
     .filter((copy) => isModeratorRole(roleOfName(roles, copy.resource.name)))
     .sort((a, b) => newestFirst(a.resource, b.resource));
 
-  const likedBy: string[] = [];
+  const likedBy = new Set(indexLikeKeys);
   const votes: PostPoll['votes'] = [];
   const closedCopy = [...copies]
     .filter(
@@ -396,7 +401,7 @@ export const resolvePost = async (
         likeKeys.includes(entry.toLowerCase())
       )
     ) {
-      likedBy.push(likeKeys[0]);
+      likedBy.add(likeKeys[0]);
     }
 
     const vote = copy.post.poll && findOwnVote(copy.post.poll, name, address);
@@ -437,8 +442,8 @@ export const resolvePost = async (
       pinnedByUserId: pinnedCopy?.post.isPinned
         ? pinnedCopy.post.pinnedByUserId
         : null,
-      likes: likedBy.length,
-      likedByAddresses: likedBy,
+      likes: likedBy.size,
+      likedByAddresses: [...likedBy],
       tips: Math.min(
         tippers.length,
         Math.max(0, ...tippers.map((copy) => copy.post.tips))
@@ -446,6 +451,40 @@ export const resolvePost = async (
     },
     isIncomplete
   );
+};
+
+/**
+ * Before 1.2.0 a like could end up only in the thread index of the person who
+ * gave it. Such an index proves the like of its publisher, and nothing else.
+ */
+export const readIndexLikes = async (
+  resources: ForumResource[],
+  read: ReadRecord,
+  addressOf: AddressOf
+): Promise<{ likeKeys: Map<string, string[]>; isIncomplete: boolean }> => {
+  const likeKeys = new Map<string, string[]>();
+  let isIncomplete = false;
+
+  await Promise.all(
+    resources.map(async (resource) => {
+      const result = await read(resource);
+      isIncomplete = isIncomplete || result.state === 'pending';
+      const likes =
+        result.state === 'ready' ? parseThreadIndexLikes(result.data) : [];
+      if (likes.length === 0) {
+        return;
+      }
+
+      const ownKeys = likeKeysOf(resource.name, await addressOf(resource.name));
+      likes.forEach(({ postId, likedBy }) => {
+        if (likedBy.some((key) => ownKeys.includes(key.toLowerCase()))) {
+          likeKeys.set(postId, [...(likeKeys.get(postId) ?? []), ownKeys[0]]);
+        }
+      });
+    })
+  );
+
+  return { likeKeys, isIncomplete };
 };
 
 export type ThreadActivity = {
