@@ -15,6 +15,7 @@ type ThreadPostCardProps = {
   searchQuery?: string;
   replyContextHighlighted?: boolean;
   isOwner: boolean;
+  canPin: boolean;
   canModerate: boolean;
   hasLiked: boolean;
   tipCount: number;
@@ -62,6 +63,7 @@ const ThreadPostCard = ({
   searchQuery = '',
   replyContextHighlighted = false,
   isOwner,
+  canPin,
   canModerate,
   hasLiked,
   tipCount,
@@ -410,7 +412,7 @@ const ThreadPostCard = ({
             </button>
           </>
         ) : null}
-        {canModerate ? (
+        {canPin ? (
           <button
             type="button"
             className={actionButtonClass}
@@ -447,6 +449,7 @@ const areThreadPostCardPropsEqual = (
     prev.searchQuery === next.searchQuery &&
     prev.replyContextHighlighted === next.replyContextHighlighted &&
     prev.isOwner === next.isOwner &&
+    prev.canPin === next.canPin &&
     prev.canModerate === next.canModerate &&
     prev.hasLiked === next.hasLiked &&
     prev.tipCount === next.tipCount &&

@@ -1170,6 +1170,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
               highlighted={highlightedPostId === post.id}
               replyContextHighlighted={replyContextPostId === post.parentPostId}
               isOwner={post.authorUserId === currentUser.id}
+              canPin={canModerate}
               canModerate={canDeletePosts}
               hasLiked={
                 likeActorId
@@ -1220,6 +1221,7 @@ const ThreadPage = ({ onSearchQueryChange }: ThreadPageProps) => {
             highlighted={highlightedPostId === post.id}
             replyContextHighlighted={replyContextPostId === post.parentPostId}
             isOwner={post.authorUserId === currentUser.id}
+            canPin={canModerate}
             canModerate={canDeletePosts}
             hasLiked={
               likeActorId ? post.likedByAddresses.includes(likeActorId) : false
