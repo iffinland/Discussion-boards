@@ -231,6 +231,7 @@ describe('role decisions', () => {
     publishRole(node, 'mona', 'Qmallory', 'Moderator');
     publishRole(node, 'adam', 'Qmallory', 'Admin');
     publishRole(node, 'adam', 'Qadmin', 'SuperAdmin');
+    publishRole(node, 'adam', 'Qmoderator', 'Admin');
     publishRole(node, 'adam', 'Qsara', 'Member');
     publishRole(node, 'sara', 'Qbob', 'SuperAdmin');
     publishRole(node, 'sara', 'Qcarol', 'Admin');

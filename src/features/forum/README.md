@@ -18,8 +18,6 @@
 - QDN resource readiness is gated in `src/services/qdn/qdnReadiness.ts`.
 - Home and Thread use skeleton states during auth/resource loading.
 - Thread post list uses incremental rendering with `IntersectionObserver`.
-- Thread posts use local `offline-first` cache (`src/services/forum/threadPostCache.ts`).
-- Background idle sync warms recent thread caches.
 - `qapp-core` mounts immediately through `AppWrapper` / `GlobalProvider` so auth and Qortal bridge setup happen as early as possible.
 
 ## Rules
