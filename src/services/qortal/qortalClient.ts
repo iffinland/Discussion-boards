@@ -28,6 +28,7 @@ const READ_ACTIONS = new Set([
   'GET_QDN_RESOURCE_URL',
   'GET_ACCOUNT_NAMES',
   'GET_NAME_DATA',
+  'SEARCH_TRANSACTIONS',
 ]);
 
 interface QortalRequestOptions {

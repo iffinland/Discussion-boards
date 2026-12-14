@@ -360,6 +360,36 @@ export const readForumRecord = async (
   return waitBriefly(request);
 };
 
+/** All published versions of one document, at most one for each name. */
+export const listExactResources = async (identifier: string) =>
+  (await listForumResources(identifier)).filter(
+    (resource) => resource.identifier === identifier
+  );
+
+/**
+ * Reads the person's own document before it is changed. Writing without its
+ * current content would remove everything the person has published there.
+ */
+export const readOwnDocument = async (
+  name: string,
+  identifier: string
+): Promise<unknown> => {
+  const own = (await listExactResources(identifier)).find(
+    (resource) => resource.name.toLowerCase() === name.trim().toLowerCase()
+  );
+  if (!own) {
+    return null;
+  }
+
+  const result = await readForumRecord(own);
+  if (result.state !== 'ready') {
+    throw new Error(
+      'Your earlier actions in this thread are still being downloaded to this node. Try again in a moment.'
+    );
+  }
+  return result.data;
+};
+
 /** Removes copies written by versions before 1.2.0, which were not verified. */
 export const removeObsoleteStorage = () => {
   try {

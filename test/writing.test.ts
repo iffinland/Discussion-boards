@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
   ROLE_REGISTRY_IDENTIFIER,
-  THREAD_INDEX_PREFIX,
+  toActivityIdentifier,
+  toModerationIdentifier,
   toPostIdentifier,
 } from '../src/services/forum/forumIdentifiers';
 import type { PostPoll, SubTopic, Topic } from '../src/types';
@@ -12,6 +13,8 @@ import {
   makeSubTopic,
   makeTopic,
   missingFile,
+  publishActivity,
+  publishModeration,
   publishPost,
   publishRoles,
   publishSubTopic,
@@ -41,11 +44,6 @@ const signIn = (name: string | null, address: string) => {
   Object.assign(auth, { name, primaryName: name, address });
 };
 
-const threadIndexOf = (name: string) =>
-  node.find(name, `${THREAD_INDEX_PREFIX}${subTopic.id}`) as
-    | { snapshot: { posts: unknown[] } }
-    | undefined;
-
 beforeEach(() => {
   localStorage.clear();
   node = createFakeNode();
@@ -62,7 +60,7 @@ beforeEach(() => {
 });
 
 describe('posts', () => {
-  test('posts written meanwhile by others stay in the index and on screen', async () => {
+  test('posts written meanwhile by others stay on screen', async () => {
     publishPost(node, 'bob', makePost('bob', subTopic.id, 'first'));
     const forum = await openThread(subTopic.id);
     publishPost(node, 'carol', makePost('carol', subTopic.id, 'second'));
@@ -71,10 +69,11 @@ describe('posts', () => {
     );
     expect(result).toEqual({ ok: true });
     expect(forum.contents()).toEqual(['first', 'second', 'third']);
-    expect(threadIndexOf('alice')?.snapshot.posts).toHaveLength(3);
+    const [request] = node.requests.filter(({ action }) => action === PUBLISH);
+    expect(request.resources).toHaveLength(1);
   });
 
-  test('an unreadable post does not block writing, but no index is written', async () => {
+  test('an unreadable post does not block writing', async () => {
     publishPost(node, 'bob', makePost('bob', subTopic.id, 'missing'));
     node.intercept = ({ action, name }) =>
       action === 'FETCH_QDN_RESOURCE' && name === 'bob'
@@ -92,7 +91,6 @@ describe('posts', () => {
     );
     expect(result.ok).toBe(true);
     expect(forum.contents()).toEqual(['hi']);
-    expect(threadIndexOf('alice')).toBeUndefined();
   });
 
   test('a thread that cannot be listed cannot be written to', async () => {
@@ -162,7 +160,8 @@ describe('posts', () => {
     expect(node.count(PUBLISH)).toBe(0);
   });
 
-  test('a post counts as published when only its index failed', async () => {
+  test('a sub-topic counts as published when only the index failed', async () => {
+    signIn('adam', 'Qadmin');
     node.intercept = ({ action, resources }) => {
       if (action !== PUBLISH) {
         return undefined;
@@ -178,12 +177,19 @@ describe('posts', () => {
         },
       });
     };
-    const forum = await openThread(subTopic.id);
+    const forum = await openForum();
+    await forum.untilReady();
     const result = await perform(() =>
-      forum.actions.createPost({ subTopicId: subTopic.id, content: 'once' })
+      forum.actions.createSubTopic({
+        topicId: topic.id,
+        title: 'Once',
+        description: 'Only one',
+        access: 'everyone',
+        allowedAddresses: [],
+      })
     );
     expect(result.ok).toBe(true);
-    expect(forum.contents()).toEqual(['once']);
+    expect(forum.data.subTopics.map((item) => item.title)).toContain('Once');
   });
 
   test('an account without a name is told to register one', async () => {
@@ -263,7 +269,12 @@ describe('likes, votes and tips', () => {
     await perform(() =>
       forum.actions.voteOnPoll({ postId: post.id, optionIds: ['yes'] })
     );
-    await perform(() => forum.actions.tipPost(post.id));
+    node.payments.push({
+      signature: 'paid',
+      creatorAddress: 'Qalice',
+      recipient: 'Qbob',
+    });
+    await perform(() => forum.actions.tipPost(post.id, 'paid'));
     await perform(() => forum.actions.likePost(post.id));
     const shown = forum.post(post.id);
     expect(shown?.poll?.votes).toMatchObject([
@@ -274,17 +285,25 @@ describe('likes, votes and tips', () => {
 });
 
 describe('moderation and roles', () => {
-  const assignment = { address: 'Qnew', role: 'Moderator' } as const;
+  const NEW_ADDRESS = `Q${'n'.repeat(33)}`;
+  const assignment = { address: NEW_ADDRESS, role: 'Moderator' } as const;
+  const published = () =>
+    node.requests
+      .filter(({ action }) => action === PUBLISH)
+      .flatMap(({ resources }) =>
+        (resources as PublishedResource[]).map((item) => item.identifier)
+      );
 
-  test('an admin setting keeps changes made meanwhile', async () => {
+  test('an admin decision does not replace the sub-topic or other decisions', async () => {
     signIn('adam', 'Qadmin');
     const forum = await openForum();
     await forum.untilReady();
-    publishSubTopic(node, 'sysop', { ...subTopic, isPinned: true });
+    publishModeration(node, 'sysop', subTopic.id, { thread: { pinned: true } });
     const result = await perform(() =>
       forum.actions.toggleSubTopicSolved({ subTopicId: subTopic.id })
     );
     expect(result.ok).toBe(true);
+    expect(published()).toEqual([toModerationIdentifier(subTopic.id)]);
     expect(forum.data.subTopics[0]).toMatchObject({
       isSolved: true,
       isPinned: true,
@@ -292,7 +311,52 @@ describe('moderation and roles', () => {
     });
   });
 
-  test('an unreadable role list is never replaced by a new one', async () => {
+  test('several decisions of one person in a thread are all kept', async () => {
+    signIn('adam', 'Qadmin');
+    const first = makePost('bob', subTopic.id, 'first');
+    const second = makePost('bob', subTopic.id, 'second');
+    publishPost(node, 'bob', first);
+    publishPost(node, 'bob', second);
+    const forum = await openThread(subTopic.id);
+    await perform(() => forum.actions.togglePostPin(first.id));
+    await perform(() => forum.actions.deletePost({ postId: second.id }));
+    await perform(() =>
+      forum.actions.toggleSubTopicSolved({ subTopicId: subTopic.id })
+    );
+    expect(forum.contents()).toEqual(['first']);
+    expect(forum.post(first.id)?.isPinned).toBe(true);
+    expect(forum.data.subTopics[0].isSolved).toBe(true);
+    expect(new Set(published())).toEqual(
+      new Set([toModerationIdentifier(subTopic.id)])
+    );
+    expect(
+      JSON.stringify(node.find('adam', toModerationIdentifier(subTopic.id)))
+    ).not.toContain('second');
+  });
+
+  test('a moderator can lock, but not hide, through the settings', async () => {
+    signIn('mona', 'Qmoderator');
+    const forum = await openForum();
+    await forum.untilReady();
+    const save = (change: object) =>
+      perform(() =>
+        forum.actions.updateSubTopicSettings({
+          ...forum.data.subTopics[0],
+          subTopicId: subTopic.id,
+          ...change,
+        })
+      );
+    expect((await save({ visibility: 'hidden' })).ok).toBe(false);
+    expect((await save({ status: 'locked' })).ok).toBe(true);
+    expect(forum.data.subTopics[0]).toMatchObject({
+      status: 'locked',
+      visibility: 'visible',
+      lastModerationAction: 'lock',
+      lastModeratedByUserId: 'mona',
+    });
+  });
+
+  test('roles cannot be changed while they are unreadable', async () => {
     signIn('sysop', node.owners.sysop);
     node.intercept = ({ action, identifier }) =>
       action === 'FETCH_QDN_RESOURCE' && identifier === ROLE_REGISTRY_IDENTIFIER
@@ -312,24 +376,71 @@ describe('moderation and roles', () => {
       forum.actions.upsertRoleAssignment(assignment)
     );
     expect(saved.ok).toBe(true);
-    expect(node.find('sysop', ROLE_REGISTRY_IDENTIFIER)).toMatchObject({
-      registry: { admins: ['Qadmin'], moderators: ['Qmoderator', 'Qnew'] },
+    expect(forum.data.roleRegistry).toMatchObject({
+      admins: ['Qadmin'],
+      moderators: ['Qmoderator', NEW_ADDRESS],
     });
   });
 
-  test('a Super Admin is told that only the SysOp can change roles', async () => {
-    publishRoles(node, 'sysop', { sysOps: ['Qalice'] });
-    publishRoles(node, 'mallory', { sysOps: ['Qmallory'] });
+  test('an admin can appoint and remove moderators, but not admins', async () => {
+    signIn('adam', 'Qadmin');
     const forum = await openForum();
     await forum.untilReady();
-    expect(forum.data.currentUser.role).toBe('SuperAdmin');
-    expect(forum.data.roleRegistry.sysOps).toEqual(['Qalice']);
-    const result = await perform(() =>
-      forum.actions.upsertRoleAssignment(assignment)
+    const change = (role: 'Admin' | 'Moderator') =>
+      perform(() =>
+        forum.actions.upsertRoleAssignment({ address: NEW_ADDRESS, role })
+      );
+    expect((await change('Admin')).ok).toBe(false);
+    expect((await change('Moderator')).ok).toBe(true);
+    expect(forum.data.roleRegistry.moderators).toContain(NEW_ADDRESS);
+    const removed = await perform(() =>
+      forum.actions.removeRoleAssignment(NEW_ADDRESS)
     );
-    expect(result).toEqual({
-      ok: false,
-      error: 'Only the SysOp can manage forum roles.',
+    expect(removed.ok).toBe(true);
+    expect(forum.data.roleRegistry.moderators).not.toContain(NEW_ADDRESS);
+  });
+});
+
+describe('own earlier actions', () => {
+  test('are never overwritten while they cannot be read', async () => {
+    const liked = makePost('bob', subTopic.id, 'liked before');
+    const post = makePost('bob', subTopic.id, 'new');
+    publishPost(node, 'bob', liked);
+    publishPost(node, 'bob', post);
+    publishActivity(node, 'alice', subTopic.id, { likes: [liked.id] });
+    const identifier = toActivityIdentifier(subTopic.id);
+    node.intercept = (request) =>
+      request.action === 'FETCH_QDN_RESOURCE' &&
+      request.identifier === identifier
+        ? Promise.reject(missingFile())
+        : undefined;
+    const forum = await openThread(subTopic.id);
+    const refused = await perform(() => forum.actions.likePost(post.id));
+    expect(refused.ok).toBe(false);
+    expect(node.count(PUBLISH)).toBe(0);
+
+    node.intercept = () => undefined;
+    await perform(() => forum.actions.likePost(post.id));
+    expect(node.find('alice', identifier)).toMatchObject({
+      likes: [liked.id, post.id],
     });
+  });
+
+  test('an edit publishes only what the author did', async () => {
+    const post = makePost('alice', subTopic.id, 'old text');
+    publishPost(node, 'alice', post);
+    publishActivity(node, 'bob', subTopic.id, { likes: [post.id] });
+    const forum = await openThread(subTopic.id);
+    expect(forum.post(post.id)?.likes).toBe(1);
+    await perform(() =>
+      forum.actions.updatePost({ postId: post.id, content: 'new text' })
+    );
+    expect(forum.post(post.id)).toMatchObject({
+      content: 'new text',
+      likes: 1,
+    });
+    expect(
+      node.find('alice', toPostIdentifier(subTopic.id, post.id))?.post
+    ).toMatchObject({ likes: 0, likedByAddresses: [] });
   });
 });

@@ -4,7 +4,11 @@ import {
   SUBTOPIC_PREFIX,
   THREAD_INDEX_PREFIX,
   TOPIC_PREFIX,
+  toActivityIdentifier,
+  toModerationIdentifier,
   toPostIdentifier,
+  toRoleIdentifier,
+  toVoteIdentifier,
 } from '../src/services/forum/forumIdentifiers';
 import type { Post, SubTopic, Topic } from '../src/types';
 
@@ -53,6 +57,11 @@ export const createFakeNode = () => {
   const node = {
     owners,
     requests: [] as Request[],
+    payments: [] as Array<{
+      signature: string;
+      creatorAddress: string;
+      recipient: string;
+    }>,
     /** Return a value to replace an answer, or throw to make it fail. */
     intercept: (() => undefined) as (request: Request) => unknown,
 
@@ -122,6 +131,18 @@ export const createFakeNode = () => {
           }
           return structuredClone(data);
         }
+        case 'SEARCH_TRANSACTIONS':
+          return node.payments
+            .filter(
+              (item) =>
+                item.creatorAddress === request.address ||
+                item.recipient === request.address
+            )
+            .map((item) => ({
+              ...item,
+              type: 'PAYMENT',
+              amount: '1.00000000',
+            }));
         case 'GET_QDN_RESOURCE_STATUS':
           return { status: 'DOWNLOADING' };
         case 'PUBLISH_QDN_RESOURCE':
@@ -281,4 +302,78 @@ export const publishRoles = (
     type: 'role-registry',
     updatedAt: 1,
     registry: { sysOps: [], admins: [], moderators: [], ...roles },
+  });
+
+export const publishModeration = (
+  node: FakeNode,
+  name: string,
+  subTopicId: string,
+  decisions: {
+    thread?: Record<string, boolean>;
+    posts?: Record<string, Record<string, boolean>>;
+  },
+  at = Date.now()
+) => {
+  const toDecisions = (values: Record<string, boolean> = {}) =>
+    Object.fromEntries(
+      Object.entries(values).map(([field, value]) => [field, { value, at }])
+    );
+  node.publish(name, toModerationIdentifier(subTopicId), {
+    version: 1,
+    type: 'thread-moderation',
+    updatedAt: 1,
+    thread: toDecisions(decisions.thread),
+    posts: Object.fromEntries(
+      Object.entries(decisions.posts ?? {}).map(([id, values]) => [
+        id,
+        toDecisions(values),
+      ])
+    ),
+  });
+};
+
+export const publishRole = (
+  node: FakeNode,
+  name: string,
+  address: string,
+  role: string
+) =>
+  node.publish(name, toRoleIdentifier(address), {
+    version: 1,
+    type: 'role-decision',
+    updatedAt: 1,
+    address,
+    role,
+  });
+
+export const publishVote = (
+  node: FakeNode,
+  name: string,
+  postId: string,
+  optionIds: string[]
+) =>
+  node.publish(name, toVoteIdentifier(postId), {
+    version: 1,
+    type: 'poll-vote',
+    updatedAt: 1,
+    postId,
+    optionIds,
+  });
+
+export const publishActivity = (
+  node: FakeNode,
+  name: string,
+  subTopicId: string,
+  activity: {
+    likes?: string[];
+    tips?: Array<{ postId: string; signature: string }>;
+  }
+) =>
+  node.publish(name, toActivityIdentifier(subTopicId), {
+    version: 1,
+    type: 'thread-activity',
+    updatedAt: 1,
+    likes: [],
+    tips: [],
+    ...activity,
   });

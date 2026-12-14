@@ -13,6 +13,7 @@ import HighlightedText from '../components/common/HighlightedText';
 import PublicContentNotice from '../components/common/PublicContentNotice';
 import { useForumActions, useForumData } from '../hooks/useForumData';
 import { canAccessSubTopic } from '../services/forum/forumAccess';
+import { canChangeRole } from '../services/forum/forumRoles';
 import {
   buildForumStructureSearchIndex,
   createSearchHaystack,
@@ -224,7 +225,15 @@ const Home = ({ searchQuery }: HomeProps) => {
     currentUser.role === 'SysOp';
   const isSysOp = currentUser.role === 'SysOp';
   const isSuperAdmin = currentUser.role === 'SuperAdmin';
-  const canManageRoles = isSysOp;
+  const canManageRoles = isAdmin;
+  const assignableRoles = ASSIGNABLE_ROLE_OPTIONS.filter((option) =>
+    canChangeRole(currentUser.role, 'Member', option.value)
+  );
+  const selectedRole = assignableRoles.some(
+    (option) => option.value === roleType
+  )
+    ? roleType
+    : 'Moderator';
   const canCreateMainTopics = isAdmin;
   const canModerate = currentUser.role !== 'Member';
   const normalizedSearchQuery = searchQuery.trim();
@@ -859,7 +868,7 @@ const Home = ({ searchQuery }: HomeProps) => {
 
     const result = await upsertRoleAssignment({
       address: roleAddress,
-      role: roleType,
+      role: selectedRole,
     });
 
     if (!result.ok) {
@@ -868,7 +877,9 @@ const Home = ({ searchQuery }: HomeProps) => {
     }
 
     setRoleAddress('');
-    setRoleFeedback(`${roleLabelByType[roleType]} role updated successfully.`);
+    setRoleFeedback(
+      `${roleLabelByType[selectedRole]} role updated successfully.`
+    );
   };
 
   const handleRemoveRole = async (address: string) => {
@@ -1394,6 +1405,11 @@ const Home = ({ searchQuery }: HomeProps) => {
               <p className="text-ui-muted text-xs break-all">
                 Authenticated as: {authenticatedAddress ?? 'No wallet detected'}
               </p>
+              <p className="text-ui-muted text-xs">
+                You can give and take away roles below your own. When someone
+                loses a role, their moderation, their role decisions and the
+                main topics published only by them no longer count.
+              </p>
             </div>
 
             {areRolesCurrent ? null : (
@@ -1411,7 +1427,7 @@ const Home = ({ searchQuery }: HomeProps) => {
                 className="bg-surface-card text-ui-strong w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
               />
               <select
-                value={roleType}
+                value={selectedRole}
                 onChange={(event) =>
                   setRoleType(
                     event.target.value as 'SuperAdmin' | 'Admin' | 'Moderator'
@@ -1419,7 +1435,7 @@ const Home = ({ searchQuery }: HomeProps) => {
                 }
                 className="bg-surface-card text-ui-strong w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
               >
-                {ASSIGNABLE_ROLE_OPTIONS.map((option) => (
+                {assignableRoles.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
@@ -1446,13 +1462,19 @@ const Home = ({ searchQuery }: HomeProps) => {
                       className="bg-surface-card border-brand-primary flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                     >
                       {renderRoleIdentity(address)}
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveRole(address)}
-                        className="text-brand-accent-strong text-xs font-semibold"
-                      >
-                        Remove
-                      </button>
+                      {canChangeRole(
+                        currentUser.role,
+                        'SuperAdmin',
+                        'Member'
+                      ) ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveRole(address)}
+                          className="text-brand-accent-strong text-xs font-semibold"
+                        >
+                          Remove
+                        </button>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
@@ -1467,13 +1489,15 @@ const Home = ({ searchQuery }: HomeProps) => {
                       className="bg-surface-card border-brand-primary flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                     >
                       {renderRoleIdentity(address)}
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveRole(address)}
-                        className="text-brand-accent-strong text-xs font-semibold"
-                      >
-                        Remove
-                      </button>
+                      {canChangeRole(currentUser.role, 'Admin', 'Member') ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveRole(address)}
+                          className="text-brand-accent-strong text-xs font-semibold"
+                        >
+                          Remove
+                        </button>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
@@ -1490,13 +1514,19 @@ const Home = ({ searchQuery }: HomeProps) => {
                       className="bg-surface-card border-brand-primary flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                     >
                       {renderRoleIdentity(address)}
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveRole(address)}
-                        className="text-brand-accent-strong text-xs font-semibold"
-                      >
-                        Remove
-                      </button>
+                      {canChangeRole(
+                        currentUser.role,
+                        'Moderator',
+                        'Member'
+                      ) ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveRole(address)}
+                          className="text-brand-accent-strong text-xs font-semibold"
+                        >
+                          Remove
+                        </button>
+                      ) : null}
                     </li>
                   ))}
                 </ul>

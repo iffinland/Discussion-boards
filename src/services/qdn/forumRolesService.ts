@@ -1,22 +1,39 @@
 import type { ForumRoleRegistry, UserRole } from '../../types';
 import {
+  assertIdentifierLength,
   FORUM_SERVICE,
+  ROLE_PREFIX,
   ROLE_REGISTRY_IDENTIFIER,
+  toRoleIdentifier,
 } from '../forum/forumIdentifiers';
 import { isObject } from '../forum/forumPayloads';
-import { resolveRoleForAddress, type RolesByName } from '../forum/forumRoles';
+import {
+  resolveRegistry,
+  resolveRoleForAddress,
+  type RoleDecision,
+  type RolesByName,
+} from '../forum/forumRoles';
 import { requestQortal } from '../qortal/qortalClient';
 import { getAccountNames } from '../qortal/walletService';
 import {
   listForumResources,
   readForumRecord,
   rememberPublication,
+  type ForumResource,
 } from './forumRecords';
 import { encodeBase64Json } from './publishEncoding';
 
 export const PRIMARY_SYSOP_ADDRESS = 'QiY1TzA7WYAN8DQpNLFpnWLqFnwnwyviLE';
 const LAST_KNOWN_STORAGE_KEY = 'forum-roles:v1';
 
+const ASSIGNABLE_ROLES: UserRole[] = [
+  'SuperAdmin',
+  'Admin',
+  'Moderator',
+  'Member',
+];
+
+/** The list used before 1.3.0. It is still the starting point. */
 type RoleRegistryPayload = {
   version: 1;
   type: 'role-registry';
@@ -156,7 +173,7 @@ const writeLastKnown = (authority: ForumAuthority) => {
 
 const loadRegistry = async (
   sysOpNames: string[]
-): Promise<ForumRoleRegistry> => {
+): Promise<{ registry: ForumRoleRegistry; publishedAt: number }> => {
   if (sysOpNames.length === 0) {
     throw new Error('The name of the forum SysOp could not be read.');
   }
@@ -170,7 +187,7 @@ const loadRegistry = async (
     )
     .sort((a, b) => b.publishedAt - a.publishedAt)[0];
   if (!newest) {
-    return createDefaultRoleRegistry();
+    return { registry: createDefaultRoleRegistry(), publishedAt: 0 };
   }
 
   // An older list must never replace the newest one, so there is no fallback.
@@ -180,8 +197,53 @@ const loadRegistry = async (
   if (!payload) {
     throw new Error('The forum role list is not available on this node yet.');
   }
-  return toForumRoleRegistry(payload);
+  return {
+    registry: toForumRoleRegistry(payload),
+    publishedAt: newest.publishedAt,
+  };
 };
+
+const parseRoleDecision = (
+  raw: unknown,
+  resource: ForumResource
+): RoleDecision | null =>
+  isObject(raw) &&
+  raw.type === 'role-decision' &&
+  typeof raw.address === 'string' &&
+  toRoleIdentifier(raw.address) === resource.identifier &&
+  ASSIGNABLE_ROLES.some((role) => role === raw.role)
+    ? {
+        address: raw.address,
+        role: raw.role as UserRole,
+        by: resource.name,
+        at: resource.publishedAt,
+      }
+    : null;
+
+const namesOf = async (addresses: string[]) =>
+  (await Promise.all(addresses.map(getAccountNames))).flat();
+
+/** Reads the decisions of the given people. A missing one could change roles. */
+const readDecisions = async (resources: ForumResource[], names: Set<string>) =>
+  (
+    await Promise.all(
+      resources
+        .filter((resource) => names.has(resource.name.trim().toLowerCase()))
+        .map(async (resource) => {
+          const result = await readForumRecord(resource);
+          if (result.state === 'pending') {
+            throw new Error(
+              'A role decision is not available on this node yet.'
+            );
+          }
+          const decision =
+            result.state === 'ready'
+              ? parseRoleDecision(result.data, resource)
+              : null;
+          return decision ? [decision] : [];
+        })
+    )
+  ).flat();
 
 const resolveRolesByName = async (registry: ForumRoleRegistry) => {
   const addresses = [
@@ -206,7 +268,16 @@ export const forumRolesService = {
       () => []
     );
     try {
-      const registry = await loadRegistry(sysOpNames);
+      const [base, decisions] = await Promise.all([
+        loadRegistry(sysOpNames),
+        listForumResources(ROLE_PREFIX),
+      ]);
+      const registry = await resolveRegistry(
+        base.registry,
+        base.publishedAt,
+        (names) => readDecisions(decisions, names),
+        namesOf
+      );
       const authority: ForumAuthority = {
         registry,
         rolesByName: await resolveRolesByName(registry),
@@ -227,41 +298,31 @@ export const forumRolesService = {
     }
   },
 
-  async publishRoleRegistry(registry: ForumRoleRegistry, ownerName: string) {
+  async publishRole(address: string, role: UserRole, ownerName: string) {
     const updatedAt = Date.now();
-    const sysOps = normalizeAddressList(registry.sysOps);
-    const admins = normalizeAddressList(registry.admins).filter(
-      (address) => !sysOps.includes(address)
-    );
-    const moderators = normalizeAddressList(registry.moderators).filter(
-      (address) => !sysOps.includes(address) && !admins.includes(address)
-    );
-    const payload: RoleRegistryPayload = {
+    const identifier = toRoleIdentifier(address);
+    assertIdentifierLength(identifier);
+    const payload = {
       version: 1,
-      type: 'role-registry',
+      type: 'role-decision',
       updatedAt,
-      registry: {
-        primarySysOpAddress: PRIMARY_SYSOP_ADDRESS,
-        superAdminAddress: PRIMARY_SYSOP_ADDRESS,
-        sysOps,
-        admins,
-        moderators,
-      },
+      address,
+      role,
     };
 
     await requestQortal<unknown>({
       action: 'PUBLISH_QDN_RESOURCE',
       service: FORUM_SERVICE,
       name: ownerName,
-      identifier: ROLE_REGISTRY_IDENTIFIER,
-      title: 'Forum role registry',
-      description: 'Qortal discussion board role registry',
-      tags: ['forum', 'roles', 'qforum'],
+      identifier,
+      title: 'Forum role',
+      description: 'Role of one wallet on the discussion board',
+      tags: ['forum', 'role', 'qforum'],
       data64: encodeBase64Json(payload),
     });
     rememberPublication({
       name: ownerName,
-      identifier: ROLE_REGISTRY_IDENTIFIER,
+      identifier,
       payload,
       publishedAt: updatedAt,
     });

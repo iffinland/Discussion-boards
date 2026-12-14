@@ -12,6 +12,10 @@ export const IMAGE_PREFIX = `${FORUM_NAMESPACE}-img-`;
 export const ATTACHMENT_PREFIX = `${FORUM_NAMESPACE}-att-`;
 export const ROLE_REGISTRY_IDENTIFIER = `${FORUM_NAMESPACE}-roles-default`;
 export const TOPIC_DIRECTORY_IDENTIFIER = `${FORUM_NAMESPACE}-index-topics`;
+const ACTIVITY_PREFIX = `${FORUM_NAMESPACE}-act-`;
+const VOTE_PREFIX = `${FORUM_NAMESPACE}-vote-`;
+export const MODERATION_PREFIX = `${FORUM_NAMESPACE}-mod-`;
+export const ROLE_PREFIX = `${FORUM_NAMESPACE}-role-`;
 export const THREAD_INDEX_PREFIX = `${FORUM_NAMESPACE}-index-thread-`;
 
 const MAX_IDENTIFIER_LENGTH = 64;
@@ -32,6 +36,18 @@ export const toThreadPartition = (subTopicId: string) =>
 
 export const toPostIdentifier = (subTopicId: string, postId: string) =>
   `${POST_PREFIX}${toThreadPartition(subTopicId)}-${postId}`;
+
+export const toActivityIdentifier = (subTopicId: string) =>
+  `${ACTIVITY_PREFIX}${subTopicId}`;
+
+export const toVoteIdentifier = (postId: string) => `${VOTE_PREFIX}${postId}`;
+
+export const toModerationIdentifier = (subTopicId: string) =>
+  `${MODERATION_PREFIX}${subTopicId}`;
+
+/** Searches ignore letter case, so the exact address is in the document. */
+export const toRoleIdentifier = (address: string) =>
+  `${ROLE_PREFIX}${address.toLowerCase()}`;
 
 /** Early versions published posts without the thread partition. */
 export const LEGACY_POST_PREFIX = `${POST_PREFIX}post_`;

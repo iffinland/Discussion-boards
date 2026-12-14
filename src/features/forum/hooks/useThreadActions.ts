@@ -40,7 +40,7 @@ type UseThreadActionsParams = {
     postId: string;
     reason?: string | null;
   }) => Promise<ForumMutationResult>;
-  tipPost: (postId: string) => Promise<ForumMutationResult>;
+  tipPost: (postId: string, signature: string) => Promise<ForumMutationResult>;
   resolveAuthorDisplayName: (authorUserId: string) => string;
 };
 
@@ -280,8 +280,9 @@ export const useThreadActions = ({
     }
 
     setIsSendingTip(true);
+    let payment: { signature?: unknown } | null = null;
     try {
-      await requestQortal({
+      payment = await requestQortal<{ signature?: unknown } | null>({
         action: 'SEND_COIN',
         coin: 'QORT',
         recipient: resolvedAddress,
@@ -311,14 +312,14 @@ export const useThreadActions = ({
     setIsTipModalOpen(false);
     setTipAmount('0');
     setFeedback(`Tip sent to @${trimmedRecipientName}.`);
-    if (!tipTargetPostId) {
-      return;
-    }
-
-    const counterResult = await tipPost(tipTargetPostId);
+    const signature = payment?.signature;
+    const counterResult =
+      tipTargetPostId && typeof signature === 'string' && signature
+        ? await tipPost(tipTargetPostId, signature)
+        : { ok: false };
     if (!counterResult.ok) {
       setFeedback(
-        `Tip sent to @${trimmedRecipientName}. Only the tip counter on the post was not updated.`
+        `Tip sent to @${trimmedRecipientName}. Only the tip counter on the post was not updated; do not pay again.`
       );
     }
   }, [

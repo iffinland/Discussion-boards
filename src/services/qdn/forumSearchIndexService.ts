@@ -1,8 +1,7 @@
-import type { Post, PostAttachment, SubTopic, Topic } from '../../types';
+import type { SubTopic, Topic } from '../../types';
 import {
   assertIdentifierLength,
   FORUM_SERVICE,
-  THREAD_INDEX_PREFIX,
   TOPIC_DIRECTORY_IDENTIFIER,
 } from '../forum/forumIdentifiers';
 import { isObject } from '../forum/forumPayloads';
@@ -12,8 +11,7 @@ import { listForumResources, readForumRecord } from './forumRecords';
 import { encodeBase64Json } from './publishEncoding';
 
 /*
- * Index documents repeat forum content in one file. Versions before 1.2.0 read
- * them, so they are still published. This version reads only the topic index,
+ * The topic index repeats all topics and sub-topics in one file. It is read
  * only from admins, and only until the documents themselves have been read.
  */
 
@@ -54,40 +52,11 @@ type TopicDirectorySnapshot = {
   }>;
 };
 
-type ThreadSearchSnapshot = {
-  subTopicId: string;
-  updatedAt: number;
-  posts: Array<{
-    postId: string;
-    authorUserId: string;
-    parentPostId: string | null;
-    content: string;
-    attachments: PostAttachment[];
-    poll?: Post['poll'];
-    createdAt: string;
-    updatedAt?: string | null;
-    editedAt?: string | null;
-    isPinned?: boolean;
-    pinnedAt?: string | null;
-    pinnedByUserId?: string | null;
-    likes: number;
-    tips: number;
-    likedByAddresses: string[];
-  }>;
-};
-
 type TopicDirectoryPayload = {
   version: 1;
   type: 'topic-directory-index';
   updatedAt: number;
   snapshot: TopicDirectorySnapshot;
-};
-
-type ThreadIndexPayload = {
-  version: 1;
-  type: 'thread-search-index';
-  updatedAt: number;
-  snapshot: ThreadSearchSnapshot;
 };
 
 export type TopicDirectoryHint = {
@@ -232,7 +201,7 @@ const parseTopicDirectoryPayload = (
 const toPublishResource = (
   ownerName: string,
   identifier: string,
-  payload: TopicDirectoryPayload | ThreadIndexPayload,
+  payload: TopicDirectoryPayload,
   title: string,
   description: string,
   tags: string[]
@@ -357,52 +326,6 @@ export const forumSearchIndexService = {
       'Forum topic directory index',
       'Persistent forum search index for topics and sub-topics',
       ['forum', 'search', 'index', 'qdb']
-    );
-  },
-
-  buildThreadIndexPublishResource(
-    subTopicId: string,
-    posts: Post[],
-    ownerName: string
-  ) {
-    const updatedAt = Date.now();
-    const identifier = `${THREAD_INDEX_PREFIX}${subTopicId}`;
-    const payload: ThreadIndexPayload = {
-      version: 1,
-      type: 'thread-search-index',
-      updatedAt,
-      snapshot: {
-        subTopicId,
-        updatedAt,
-        posts: posts
-          .filter((post) => post.subTopicId === subTopicId)
-          .map((post) => ({
-            postId: post.id,
-            authorUserId: post.authorUserId,
-            parentPostId: post.parentPostId,
-            content: post.content,
-            attachments: post.attachments,
-            poll: post.poll ?? null,
-            createdAt: post.createdAt,
-            updatedAt: post.updatedAt ?? post.editedAt ?? post.createdAt,
-            editedAt: post.editedAt ?? null,
-            isPinned: post.isPinned === true,
-            pinnedAt: post.pinnedAt ?? null,
-            pinnedByUserId: post.pinnedByUserId ?? null,
-            likes: post.likes,
-            tips: post.tips,
-            likedByAddresses: post.likedByAddresses,
-          })),
-      },
-    };
-
-    return toPublishResource(
-      ownerName,
-      identifier,
-      payload,
-      `Forum thread index ${subTopicId}`,
-      'Persistent forum search index for a thread',
-      ['forum', 'search', 'thread', 'index', 'qdb']
     );
   },
 };

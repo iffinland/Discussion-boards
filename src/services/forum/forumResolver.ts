@@ -1,6 +1,15 @@
 import type { Post, PostPoll, SubTopic, Topic } from '../../types';
 import type { ForumRecordResult, ForumResource } from '../qdn/forumRecords';
 import {
+  LEGACY_COPIES_UNTIL,
+  NO_MODERATION,
+  parseActivity,
+  parsePollVote,
+  applyThreadModeration,
+  type TipReference,
+  type ThreadModeration,
+} from './forumActions';
+import {
   canBeCreatorOf,
   parseEntityIdentifier,
   parsePostIdentifier,
@@ -31,7 +40,10 @@ import {
  * - the author is the first publisher whose name matches the hash in the id;
  * - text comes only from the author (topics and sub-topics also from admins);
  * - moderation and deletion by others need the matching role;
- * - everyone else's copy counts only for their own like, vote or tip.
+ * - likes, votes and tips count only for the person who published them.
+ *
+ * Until 1.3.0 such actions were copies of the whole post, so older copies are
+ * still read. New ones are described in forumActions.
  */
 
 export type ReadRecord = (
@@ -249,7 +261,8 @@ export const resolveSubTopic = async (
   subTopicId: string,
   resources: ForumResource[],
   roles: RolesByName,
-  read: ReadRecord
+  read: ReadRecord,
+  moderation: ThreadModeration = NO_MODERATION
 ): Promise<Resolution<SubTopic>> => {
   const creator = findCreator(subTopicId, resources);
   const parse = (data: unknown) => {
@@ -271,17 +284,18 @@ export const resolveSubTopic = async (
   };
 
   // Moderators may lock or solve a sub-topic, but not change anything else.
-  const moderation = await readNewest(
+  const legacy = await readNewest(
     resources.filter(
       (item) =>
         roleOfName(roles, item.name) === 'Moderator' &&
+        item.publishedAt < LEGACY_COPIES_UNTIL &&
         (!base.isByAdmin || item.publishedAt > resource.publishedAt)
     ),
     read,
     parse,
     creator
   );
-  const moderated = moderation.version?.payload?.subTopic;
+  const moderated = legacy.version?.payload?.subTopic;
   if (moderated) {
     subTopic = {
       ...subTopic,
@@ -291,12 +305,15 @@ export const resolveSubTopic = async (
       solvedByUserId: moderated.solvedByUserId,
       lastModerationAction: moderated.lastModerationAction,
       lastModerationReason: moderated.lastModerationReason,
-      lastModeratedByUserId: moderation.version?.resource.name ?? null,
+      lastModeratedByUserId: legacy.version?.resource.name ?? null,
       lastModeratedAt: moderated.lastModeratedAt,
     };
   }
 
-  return resolved(subTopic, base.isIncomplete || moderation.isIncomplete);
+  return resolved(
+    applyThreadModeration(subTopic, moderation.thread),
+    base.isIncomplete || legacy.isIncomplete
+  );
 };
 
 /** A like is stored as the wallet address, or as the name without one. */
@@ -312,14 +329,25 @@ const findOwnVote = (poll: PostPoll, name: string, address: string | null) =>
       vote.voterId.toLowerCase() === name.toLowerCase()
   );
 
+export type PostActions = {
+  likeKeys?: string[];
+  moderation?: ThreadModeration;
+};
+
 export const resolvePost = async (
   postId: string,
-  resources: ForumResource[],
+  allResources: ForumResource[],
   roles: RolesByName,
   read: ReadRecord,
   addressOf: AddressOf,
-  indexLikeKeys: string[] = []
+  { likeKeys: newLikeKeys = [], moderation }: PostActions = {}
 ): Promise<Resolution<Post>> => {
+  const resources = allResources.filter(
+    (resource) =>
+      canBeCreatorOf(postId, resource.name) ||
+      resource.publishedAt < LEGACY_COPIES_UNTIL
+  );
+  const decisions = moderation?.posts.get(postId) ?? {};
   const creator = findCreator(postId, resources);
   // Without the author's own document there is nothing to verify.
   if (!creator) {
@@ -355,7 +383,7 @@ export const resolvePost = async (
   );
 
   if (
-    isDeletedByAdmin ||
+    (decisions.removed?.value ?? isDeletedByAdmin) ||
     own?.isWithdrawn ||
     own?.payload?.status === 'deleted'
   ) {
@@ -366,6 +394,7 @@ export const resolvePost = async (
   }
 
   const { post } = own.payload;
+  const { pinned, pollClosed } = decisions;
   const copies = usable.flatMap((entry) =>
     entry.payload
       ? [{ resource: entry.resource, post: entry.payload.post }]
@@ -375,8 +404,8 @@ export const resolvePost = async (
     .filter((copy) => isModeratorRole(roleOfName(roles, copy.resource.name)))
     .sort((a, b) => newestFirst(a.resource, b.resource));
 
-  const likedBy = new Set(indexLikeKeys);
-  const votes: PostPoll['votes'] = [];
+  const likedBy = new Set(newLikeKeys);
+  const votes = new Map<string, PostPoll['votes'][number]>();
   const closedCopy = [...copies]
     .filter(
       (copy) =>
@@ -409,9 +438,10 @@ export const resolvePost = async (
       post.poll?.options.some((option) => option.id === id)
     );
     if (vote && optionIds?.length) {
-      votes.push({
+      const voterId = address ?? name;
+      votes.set(voterId, {
         ...vote,
-        voterId: address ?? name,
+        voterId,
         optionIds:
           post.poll?.mode === 'single' ? optionIds.slice(0, 1) : optionIds,
       });
@@ -422,7 +452,18 @@ export const resolvePost = async (
     (copy) =>
       copy.post.tips > 0 && !isSameName(copy.resource.name, creator.name)
   );
-  const pinnedCopy = moderatorCopies[0];
+  const legacyPin = moderatorCopies[0]?.post;
+  const pin = pinned
+    ? {
+        isPinned: pinned.value,
+        pinnedAt: pinned.value ? new Date(pinned.at).toISOString() : null,
+        pinnedByUserId: pinned.value ? pinned.by : null,
+      }
+    : {
+        isPinned: legacyPin?.isPinned === true,
+        pinnedAt: legacyPin?.isPinned ? legacyPin.pinnedAt : null,
+        pinnedByUserId: legacyPin?.isPinned ? legacyPin.pinnedByUserId : null,
+      };
 
   return resolved(
     {
@@ -432,16 +473,16 @@ export const resolvePost = async (
       poll: post.poll
         ? {
             ...post.poll,
-            votes,
-            closedAt: closedCopy?.post.poll?.closedAt ?? null,
-            closedByUserId: closedCopy?.post.poll?.closedByUserId ?? null,
+            votes: [...votes.values()],
+            closedAt: pollClosed?.value
+              ? new Date(pollClosed.at).toISOString()
+              : (closedCopy?.post.poll?.closedAt ?? null),
+            closedByUserId: pollClosed?.value
+              ? pollClosed.by
+              : (closedCopy?.post.poll?.closedByUserId ?? null),
           }
         : null,
-      isPinned: pinnedCopy?.post.isPinned === true,
-      pinnedAt: pinnedCopy?.post.isPinned ? pinnedCopy.post.pinnedAt : null,
-      pinnedByUserId: pinnedCopy?.post.isPinned
-        ? pinnedCopy.post.pinnedByUserId
-        : null,
+      ...pin,
       likes: likedBy.size,
       likedByAddresses: [...likedBy],
       tips: Math.min(
@@ -451,6 +492,99 @@ export const resolvePost = async (
     },
     isIncomplete
   );
+};
+
+const addTo = <T>(map: Map<string, T[]>, key: string, value: T) =>
+  map.set(key, [...(map.get(key) ?? []), value]);
+
+export type ClaimedTip = TipReference & { by: string };
+
+/** Reads what each person has published about the thread under their own name. */
+export const readActivity = async (
+  resources: ForumResource[],
+  read: ReadRecord,
+  addressOf: AddressOf
+) => {
+  const likeKeys = new Map<string, string[]>();
+  const tips: ClaimedTip[] = [];
+  let isIncomplete = false;
+
+  await Promise.all(
+    resources.map(async (resource) => {
+      const result = await read(resource);
+      isIncomplete = isIncomplete || result.state === 'pending';
+      const activity =
+        result.state === 'ready' ? parseActivity(result.data) : null;
+      if (!activity) {
+        return;
+      }
+
+      const [likeKey] = likeKeysOf(
+        resource.name,
+        await addressOf(resource.name)
+      );
+      activity.likes.forEach((postId) => addTo(likeKeys, postId, likeKey));
+      activity.tips.forEach((tip) => tips.push({ ...tip, by: resource.name }));
+    })
+  );
+
+  return { likeKeys, tips, isIncomplete };
+};
+
+/**
+ * Adds the votes published as separate documents. The node states when each
+ * of them was published, so a vote after the end of the poll does not count.
+ */
+export const addPollVotes = async (
+  post: Post,
+  resources: ForumResource[],
+  read: ReadRecord,
+  addressOf: AddressOf
+): Promise<{ post: Post; isIncomplete: boolean }> => {
+  const { poll } = post;
+  if (!poll || resources.length === 0) {
+    return { post, isIncomplete: false };
+  }
+
+  const endsAt = Math.min(
+    ...[poll.closesAt, poll.closedAt].map(
+      (time) => (time && Date.parse(time)) || Infinity
+    )
+  );
+  const inTime = resources
+    .filter((resource) => resource.publishedAt <= endsAt)
+    .sort(newestFirst);
+  let isIncomplete = false;
+  const votes = await Promise.all(
+    inTime.map(async (resource) => {
+      const result = await read(resource);
+      isIncomplete = isIncomplete || result.state === 'pending';
+      const vote = result.state === 'ready' ? parsePollVote(result.data) : null;
+      const optionIds = vote?.optionIds.filter((id) =>
+        poll.options.some((option) => option.id === id)
+      );
+      return vote?.postId === post.id && optionIds?.length
+        ? {
+            voterId: (await addressOf(resource.name)) ?? resource.name,
+            optionIds:
+              poll.mode === 'single' ? optionIds.slice(0, 1) : optionIds,
+            votedAt: new Date(resource.publishedAt).toISOString(),
+          }
+        : null;
+    })
+  );
+
+  // One vote for each wallet, whatever number of names it has.
+  const byVoter = new Map<string, PostPoll['votes'][number]>();
+  [...votes, ...poll.votes].forEach((vote) => {
+    if (vote && !byVoter.has(vote.voterId)) {
+      byVoter.set(vote.voterId, vote);
+    }
+  });
+  return {
+    post: { ...post, poll: { ...poll, votes: [...byVoter.values()] } },
+    isIncomplete,
+  };
 };
 
 /**

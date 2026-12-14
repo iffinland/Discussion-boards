@@ -1,4 +1,13 @@
 import type { Post, SubTopic, Topic } from '../../types';
+import {
+  applyThreadModeration,
+  mergeModeration,
+  parseModeration,
+  type PollVotePayload,
+  type ThreadActivityPayload,
+  type ThreadModeration,
+  type ThreadModerationPayload,
+} from '../forum/forumActions';
 import { generateForumEntityId } from '../forum/forumId';
 import {
   assertIdentifierLength,
@@ -6,12 +15,16 @@ import {
   FORUM_SERVICE,
   IMAGE_PREFIX,
   LEGACY_POST_PREFIX,
+  MODERATION_PREFIX,
   POST_PREFIX,
   SUBTOPIC_PREFIX,
   THREAD_INDEX_PREFIX,
   TOPIC_PREFIX,
+  toActivityIdentifier,
+  toModerationIdentifier,
   toPostIdentifier,
   toThreadPartition,
+  toVoteIdentifier,
 } from '../forum/forumIdentifiers';
 import type {
   PostPayload,
@@ -27,18 +40,27 @@ import {
   resolveTopic,
   summarizeActivity,
   findCreator,
+  addPollVotes,
+  readActivity,
   readIndexLikes,
+  type ClaimedTip,
   type Resolution,
   type ThreadActivity,
 } from '../forum/forumResolver';
-import type { RolesByName } from '../forum/forumRoles';
+import {
+  isModeratorRole,
+  roleOfName,
+  type RolesByName,
+} from '../forum/forumRoles';
 import { perfDebugTimeStart } from '../perf/perfDebug';
 import {
   requestQortal,
   type QortalResourceToPublish,
 } from '../qortal/qortalClient';
+import { verifyPayments } from '../qortal/paymentService';
 import { resolveNameWalletAddress } from '../qortal/walletService';
 import {
+  listExactResources,
   listForumResources,
   readForumRecord,
   type ForumResource,
@@ -73,7 +95,13 @@ export type ForumPostAttachmentReference = {
 /** A document that is ready to be published, with its readable content. */
 export type ForumPublication = {
   resource: QortalResourceToPublish;
-  payload: TopicPayload | SubTopicPayload | PostPayload;
+  payload:
+    | TopicPayload
+    | SubTopicPayload
+    | PostPayload
+    | ThreadActivityPayload
+    | PollVotePayload
+    | ThreadModerationPayload;
 };
 
 export type ForumStructure = {
@@ -91,30 +119,6 @@ export type ForumThread = {
   posts: Post[];
   pendingCount: number;
   isIncomplete: boolean;
-  /** Everything needed to write a complete thread index has been read. */
-  canPublishIndex: boolean;
-};
-
-const INDEX_LIKES_TIMEOUT_MS = 4000;
-
-/** Older likes are an extra, so they may not hold up the posts for long. */
-const loadIndexLikes = async (
-  subTopicId: string
-): Promise<Awaited<ReturnType<typeof readIndexLikes>>> => {
-  const load = async () => {
-    const identifier = `${THREAD_INDEX_PREFIX}${subTopicId}`;
-    const resources = (await listForumResources(identifier)).filter(
-      (resource) => resource.identifier === identifier
-    );
-    return readIndexLikes(resources, readForumRecord, addressOf);
-  };
-  const unread = { likeKeys: new Map<string, string[]>(), isIncomplete: true };
-  return Promise.race([
-    load().catch(() => unread),
-    new Promise<typeof unread>((resolve) => {
-      setTimeout(resolve, INDEX_LIKES_TIMEOUT_MS, unread);
-    }),
-  ]);
 };
 
 const addressOf = async (name: string) => {
@@ -123,6 +127,78 @@ const addressOf = async (name: string) => {
   } catch {
     return null;
   }
+};
+
+/** Tip checks need extra requests, so they may not hold up the posts. */
+const TIP_CHECK_WAIT_MS = 4000;
+
+/** Counts the claimed tips that are real payments to the author of the post. */
+const countTips = async (posts: Post[], tips: ClaimedTip[]) => {
+  const counts = new Map<string, number>();
+  const counted = new Set<string>();
+  const bySender = new Map<string, ClaimedTip[]>();
+  tips.forEach((tip) =>
+    bySender.set(tip.by, [...(bySender.get(tip.by) ?? []), tip])
+  );
+
+  const check = Promise.all(
+    [...bySender].map(async ([name, claims]) => {
+      const sender = await addressOf(name);
+      if (!sender) {
+        return;
+      }
+      const withRecipient = (
+        await Promise.all(
+          claims.map(async (claim) => {
+            const post = posts.find((item) => item.id === claim.postId);
+            const recipient = post && (await addressOf(post.authorUserId));
+            return recipient ? [{ ...claim, recipient }] : [];
+          })
+        )
+      ).flat();
+      const verified = await verifyPayments(sender, withRecipient);
+      withRecipient.forEach(({ postId, signature }) => {
+        if (verified.has(signature) && !counted.has(signature)) {
+          counted.add(signature);
+          counts.set(postId, (counts.get(postId) ?? 0) + 1);
+        }
+      });
+    })
+  ).catch(() => undefined);
+
+  await Promise.race([
+    check,
+    new Promise((resolve) => {
+      setTimeout(resolve, TIP_CHECK_WAIT_MS);
+    }),
+  ]);
+  return counts;
+};
+
+type ModerationEntry = {
+  resource: ForumResource;
+  payload: ThreadModerationPayload;
+};
+
+/** Reads the decisions of staff members; other publishers are not even read. */
+const loadModeration = async (
+  resources: ForumResource[],
+  roles: RolesByName
+) => {
+  let isIncomplete = false;
+  const entries = await mapWithConcurrency(
+    resources.filter((resource) =>
+      isModeratorRole(roleOfName(roles, resource.name))
+    ),
+    async (resource): Promise<ModerationEntry[]> => {
+      const result = await readForumRecord(resource);
+      isIncomplete = isIncomplete || result.state === 'pending';
+      const payload =
+        result.state === 'ready' ? parseModeration(result.data) : null;
+      return payload ? [{ resource, payload }] : [];
+    }
+  );
+  return { entries: entries.flat(), isIncomplete };
 };
 
 const toPublication = (
@@ -189,7 +265,8 @@ const buildStructure = (
   topicEntries: StructureEntry<Topic>[],
   subTopicEntries: StructureEntry<SubTopic>[],
   hint: TopicDirectoryHint | null,
-  activity: Map<string, ThreadActivity>
+  activity: Map<string, ThreadActivity>,
+  moderationOf: (subTopicId: string) => ThreadModeration
 ): ForumStructure => {
   const topics: Topic[] = [];
   const subTopics: SubTopic[] = [];
@@ -213,7 +290,9 @@ const buildStructure = (
     const hinted = result.isIncomplete
       ? withCreator(hint?.subTopics.get(id), 'authorUserId', entry)
       : null;
-    const item = hinted ?? result.item;
+    const item = hinted
+      ? applyThreadModeration(hinted, moderationOf(id).thread)
+      : result.item;
     if (item && topicIds.has(item.topicId)) {
       subTopics.push(withActivity(item, activity.get(toThreadPartition(id))));
     } else if (!item && result.isPending) {
@@ -259,12 +338,23 @@ export const forumQdnService = {
     const hintPromise = forumSearchIndexService
       .loadTopicDirectoryHint(roles)
       .catch(() => null);
-    const [topicResources, subTopicResources, postResources] =
+    const [topicResources, subTopicResources, postResources, moderation] =
       await Promise.all([
         listForumResources(TOPIC_PREFIX),
         listForumResources(SUBTOPIC_PREFIX),
         listForumResources(POST_PREFIX),
+        listForumResources(MODERATION_PREFIX).then((resources) =>
+          loadModeration(resources, roles)
+        ),
       ]);
+    const moderationOf = (subTopicId: string) =>
+      mergeModeration(
+        moderation.entries.filter(
+          (entry) =>
+            entry.resource.identifier === toModerationIdentifier(subTopicId)
+        ),
+        roles
+      );
     const topicGroups = [...groupTopicResources(topicResources)];
     const subTopicGroups = [...groupSubTopicResources(subTopicResources)];
     const activity = summarizeActivity(postResources);
@@ -286,7 +376,8 @@ export const forumQdnService = {
                 result: NOT_READ_YET,
               })),
               hint,
-              activity
+              activity,
+              moderationOf
             )
           );
         }
@@ -303,7 +394,13 @@ export const forumQdnService = {
         mapWithConcurrency(subTopicGroups, async ([id, resources]) => ({
           id,
           resources,
-          result: await resolveSubTopic(id, resources, roles, readForumRecord),
+          result: await resolveSubTopic(
+            id,
+            resources,
+            roles,
+            readForumRecord,
+            moderationOf(id)
+          ),
         })),
       ]);
       const needsHint = [...topics, ...subTopics].some(
@@ -313,8 +410,10 @@ export const forumQdnService = {
         topics,
         subTopics,
         needsHint ? await hintPromise : null,
-        activity
+        activity,
+        moderationOf
       );
+      structure.isIncomplete ||= moderation.isIncomplete;
       endTiming({
         topicCount: structure.topics.length,
         subTopicCount: structure.subTopics.length,
@@ -330,11 +429,22 @@ export const forumQdnService = {
     subTopicId: string,
     roles: RolesByName
   ): Promise<ForumThread> {
-    const [indexLikes, ...lists] = await Promise.all([
-      loadIndexLikes(subTopicId),
-      listForumResources(`${POST_PREFIX}${toThreadPartition(subTopicId)}-`),
-      listForumResources(LEGACY_POST_PREFIX),
+    const [lists, oldLikes, activity, moderation] = await Promise.all([
+      Promise.all([
+        listForumResources(`${POST_PREFIX}${toThreadPartition(subTopicId)}-`),
+        listForumResources(LEGACY_POST_PREFIX),
+      ]),
+      listExactResources(`${THREAD_INDEX_PREFIX}${subTopicId}`).then(
+        (resources) => readIndexLikes(resources, readForumRecord, addressOf)
+      ),
+      listExactResources(toActivityIdentifier(subTopicId)).then((resources) =>
+        readActivity(resources, readForumRecord, addressOf)
+      ),
+      listExactResources(toModerationIdentifier(subTopicId)).then((resources) =>
+        loadModeration(resources, roles)
+      ),
     ]);
+    const decisions = mergeModeration(moderation.entries, roles);
     const groups = [...groupPostResources(lists.flat(), subTopicId)];
     const entries = await mapWithConcurrency(
       groups,
@@ -348,7 +458,13 @@ export const forumQdnService = {
           roles,
           readForumRecord,
           addressOf,
-          indexLikes.likeKeys.get(postId)
+          {
+            likeKeys: [
+              ...(oldLikes.likeKeys.get(postId) ?? []),
+              ...(activity.likeKeys.get(postId) ?? []),
+            ],
+            moderation: decisions,
+          }
         )),
       })
     );
@@ -357,12 +473,33 @@ export const forumQdnService = {
       entry.item ? entry.item.subTopicId === subTopicId : !entry.isLegacyOnly
     );
 
-    const isIncomplete = entries.some((entry) => entry.isIncomplete);
+    const posts = relevant.flatMap((entry) => (entry.item ? [entry.item] : []));
+    const [withVotes, tipCounts] = await Promise.all([
+      Promise.all(
+        posts.map(async (post) =>
+          post.poll
+            ? addPollVotes(
+                post,
+                await listExactResources(toVoteIdentifier(post.id)),
+                readForumRecord,
+                addressOf
+              )
+            : { post, isIncomplete: false }
+        )
+      ),
+      countTips(posts, activity.tips),
+    ]);
+
     return {
-      posts: relevant.flatMap((entry) => (entry.item ? [entry.item] : [])),
+      posts: withVotes.map(({ post }) => ({
+        ...post,
+        tips: post.tips + (tipCounts.get(post.id) ?? 0),
+      })),
       pendingCount: relevant.filter((entry) => entry.isPending).length,
-      isIncomplete,
-      canPublishIndex: !isIncomplete && !indexLikes.isIncomplete,
+      isIncomplete:
+        activity.isIncomplete ||
+        moderation.isIncomplete ||
+        [...entries, ...withVotes].some((entry) => entry.isIncomplete),
     };
   },
 
@@ -423,6 +560,63 @@ export const forumQdnService = {
           ? 'Qortal discussion board delete marker'
           : 'Qortal discussion board post',
         tags: ['forum', 'post', 'qforum', ...(isDeleted ? ['delete'] : [])],
+      }
+    );
+  },
+
+  buildActivityPublication(
+    subTopicId: string,
+    activity: ThreadActivityPayload,
+    ownerName: string
+  ): ForumPublication {
+    return toPublication(
+      ownerName,
+      toActivityIdentifier(subTopicId),
+      { ...activity, updatedAt: Date.now() },
+      {
+        title: 'Forum likes and tips',
+        description: 'Likes and tips given by one person in one thread',
+        tags: ['forum', 'activity', 'qforum'],
+      }
+    );
+  },
+
+  buildVotePublication(
+    postId: string,
+    optionIds: string[],
+    ownerName: string
+  ): ForumPublication {
+    return toPublication(
+      ownerName,
+      toVoteIdentifier(postId),
+      {
+        version: 1,
+        type: 'poll-vote',
+        updatedAt: Date.now(),
+        postId,
+        optionIds,
+      },
+      {
+        title: 'Forum poll vote',
+        description: 'Vote of one person in one forum poll',
+        tags: ['forum', 'vote', 'qforum'],
+      }
+    );
+  },
+
+  buildModerationPublication(
+    subTopicId: string,
+    moderation: ThreadModerationPayload,
+    ownerName: string
+  ): ForumPublication {
+    return toPublication(
+      ownerName,
+      toModerationIdentifier(subTopicId),
+      { ...moderation, updatedAt: Date.now() },
+      {
+        title: 'Forum moderation',
+        description: 'Decisions of one staff member in one thread',
+        tags: ['forum', 'moderation', 'qforum'],
       }
     );
   },

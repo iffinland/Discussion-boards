@@ -6,11 +6,26 @@ import {
   isAllowedAttachmentFile,
 } from '../../../services/forum/attachments';
 import { canAccessSubTopic } from '../../../services/forum/forumAccess';
+import {
+  emptyActivity,
+  emptyModeration,
+  parseActivity,
+  parseModeration,
+  type PostField,
+  type ThreadActivityPayload,
+  type ThreadField,
+} from '../../../services/forum/forumActions';
 import { generateForumEntityId } from '../../../services/forum/forumId';
 import {
+  toActivityIdentifier,
+  toModerationIdentifier,
+} from '../../../services/forum/forumIdentifiers';
+import {
+  canChangeRole,
   isAdminRole,
   isModeratorRole,
   isSuperAdminRole,
+  resolveRoleForAddress,
 } from '../../../services/forum/forumRoles';
 import { encodeQdnImageTag } from '../../../services/forum/richText';
 import {
@@ -19,7 +34,10 @@ import {
   type ForumStructure,
   type ForumThread,
 } from '../../../services/qdn/forumQdnService';
-import { rememberPublication } from '../../../services/qdn/forumRecords';
+import {
+  readOwnDocument,
+  rememberPublication,
+} from '../../../services/qdn/forumRecords';
 import {
   forumRolesService,
   type ForumAuthority,
@@ -31,7 +49,6 @@ import {
   type QortalResourceToPublish,
 } from '../../../services/qortal/qortalClient';
 import type {
-  ForumRoleRegistry,
   Post,
   PostAttachment,
   PostPoll,
@@ -39,6 +56,7 @@ import type {
   Topic,
   TopicAccess,
   User,
+  UserRole,
 } from '../../../types';
 import type {
   ForumMutationResult,
@@ -69,16 +87,22 @@ type TopicSettings = {
   allowedAddresses: string[];
 };
 
+type NewDecision = { value: boolean; at?: number; reason?: string | null };
+type ModerationChange = {
+  thread?: Partial<Record<ThreadField, NewDecision>>;
+  posts?: Record<string, Partial<Record<PostField, NewDecision>>>;
+};
+
 type StructureChange = {
   topics?: Topic[];
   subTopics?: SubTopic[];
+  moderation?: Record<string, ModerationChange>;
 };
-
-type PostChange = { post: Post; status?: 'active' | 'deleted' };
 
 /** A problem the user can read and act on. */
 class CommandError extends Error {}
 
+const WALLET_ADDRESS_PATTERN = /^Q[1-9A-HJ-NP-Za-km-z]{33}$/;
 const TOPIC_DESCRIPTION_MAX_LENGTH = 250;
 
 const normalizeAddressList = (input: string[]) => {
@@ -208,6 +232,9 @@ const validateAccess = (access: TopicAccess, allowedAddresses: string[]) => {
 const isSameText = (a: string, b: string) =>
   a.trim().toLowerCase() === b.trim().toLowerCase();
 
+const likeKeyOf = (address: string | null, name: string) =>
+  address ? `addr:${address.toLowerCase()}` : `user:${name.toLowerCase()}`;
+
 const mergeById = <T extends { id: string }>(items: T[], changed: T[] = []) => {
   const byId = new Map(items.map((item) => [item.id, item]));
   changed.forEach((item) => byId.set(item.id, item));
@@ -229,8 +256,8 @@ const toFailure = (error: unknown, fallback: string): ForumMutationResult => {
 };
 
 /**
- * Publishes the documents with one approval. Index files are only read by
- * versions before 1.2.0, so a failed index does not make the action fail.
+ * Publishes the documents with one approval. The index only speeds up the first
+ * view, so a failed index does not make the action fail.
  */
 const publishDocuments = async (
   name: string,
@@ -267,6 +294,56 @@ const publishDocuments = async (
         warning: `${failed.length} of ${publications.length} changes were not published: ${reasonFor(failed[0])}`,
       }
     : { ok: true };
+};
+
+const toDecisions = <TField extends string>(
+  changes: Partial<Record<TField, NewDecision>> = {}
+) =>
+  Object.fromEntries(
+    Object.entries<NewDecision | undefined>(changes).flatMap(
+      ([field, change]) =>
+        change
+          ? [
+              [
+                field,
+                {
+                  value: change.value,
+                  at: change.at ?? Date.now(),
+                  reason: change.reason?.trim() || null,
+                },
+              ],
+            ]
+          : []
+    )
+  );
+
+/** Adds new decisions to the ones the person has made in this thread before. */
+const prepareModeration = async (
+  name: string,
+  subTopicId: string,
+  change: ModerationChange
+) => {
+  const current =
+    parseModeration(
+      await readOwnDocument(name, toModerationIdentifier(subTopicId))
+    ) ?? emptyModeration();
+  return forumQdnService.buildModerationPublication(
+    subTopicId,
+    {
+      ...current,
+      thread: { ...current.thread, ...toDecisions(change.thread) },
+      posts: {
+        ...current.posts,
+        ...Object.fromEntries(
+          Object.entries(change.posts ?? {}).map(([postId, decisions]) => [
+            postId,
+            { ...current.posts[postId], ...toDecisions(decisions) },
+          ])
+        ),
+      },
+    },
+    name
+  );
 };
 
 export const useForumCommands = ({
@@ -318,7 +395,7 @@ export const useForumCommands = ({
       change: (current: ForumStructure) => StructureChange
     ): Promise<ForumMutationResult> => {
       const current = await reloadStructure(rolesByName);
-      const { topics = [], subTopics = [] } = change(current);
+      const { topics = [], subTopics = [], moderation = {} } = change(current);
       const publications = [
         ...topics.map((topic) =>
           forumQdnService.buildTopicPublication(topic, name)
@@ -326,6 +403,11 @@ export const useForumCommands = ({
         ...subTopics.map((subTopic) =>
           forumQdnService.buildSubTopicPublication(subTopic, name)
         ),
+        ...(await Promise.all(
+          Object.entries(moderation).map(([subTopicId, item]) =>
+            prepareModeration(name, subTopicId, item)
+          )
+        )),
       ];
       if (publications.length === 0) {
         return { ok: true };
@@ -340,80 +422,113 @@ export const useForumCommands = ({
         );
       }
 
-      // An index built from incomplete data would hide topics in old versions.
-      const indexes = current.isIncomplete
-        ? []
-        : [
-            forumSearchIndexService.buildTopicDirectoryIndexPublishResource(
-              mergeById(current.topics, topics).sort(
-                (a, b) => a.sortOrder - b.sortOrder
+      // The index only speeds up the first view, and only admins are trusted.
+      const indexes =
+        current.isIncomplete ||
+        !isAdminRole(currentUser.role) ||
+        topics.length + subTopics.length === 0
+          ? []
+          : [
+              forumSearchIndexService.buildTopicDirectoryIndexPublishResource(
+                mergeById(current.topics, topics).sort(
+                  (a, b) => a.sortOrder - b.sortOrder
+                ),
+                mergeById(current.subTopics, subTopics),
+                name
               ),
-              mergeById(current.subTopics, subTopics),
-              name
-            ),
-          ];
+            ];
       const result = await publishDocuments(name, publications, indexes);
       await reloadStructure(rolesByName).catch(() => undefined);
       return result;
     },
-    [reloadStructure, rolesByName]
+    [currentUser.role, reloadStructure, rolesByName]
   );
 
+  /** Publishes to a thread after reading it again, then shows the result. */
   const changeThread = useCallback(
     async (
       name: string,
       subTopicId: string,
-      change: (current: ForumThread) => PostChange
+      prepare: (
+        current: ForumThread
+      ) => ForumPublication | Promise<ForumPublication>
     ): Promise<ForumMutationResult> => {
-      const current = await reloadThread(subTopicId);
-      const { post, status = 'active' } = change(current);
-      const nextPosts = mergeById(current.posts, [post]).filter(
-        (item) => status === 'active' || item.id !== post.id
-      );
-      const indexes = !current.canPublishIndex
-        ? []
-        : [
-            forumSearchIndexService.buildThreadIndexPublishResource(
-              subTopicId,
-              nextPosts,
-              name
-            ),
-          ];
-      const result = await publishDocuments(
-        name,
-        [forumQdnService.buildPostPublication(post, name, status)],
-        indexes
-      );
+      const publication = await prepare(await reloadThread(subTopicId));
+      const result = await publishDocuments(name, [publication], []);
       await reloadThread(subTopicId).catch(() => undefined);
       return result;
     },
     [reloadThread]
   );
 
+  /** Commands that write to the same document of the person share a scope. */
   const changePost = useCallback(
+    (
+      scope: 'post' | 'activity' | 'moderation',
+      postId: string,
+      fallbackError: string,
+      prepare: (
+        target: Post,
+        name: string
+      ) => ForumPublication | Promise<ForumPublication>
+    ) => {
+      const known = posts.find((post) => post.id === postId);
+      return run(
+        `${scope}:${scope === 'post' ? postId : known?.subTopicId}`,
+        fallbackError,
+        async (name) => {
+          if (!known) {
+            throw new CommandError('Post not found.');
+          }
+          return changeThread(name, known.subTopicId, (thread) => {
+            const target = thread.posts.find((post) => post.id === postId);
+            if (!target) {
+              throw new CommandError(
+                thread.isIncomplete
+                  ? 'This post is still being downloaded to this node. Try again in a moment.'
+                  : 'This post is no longer available.'
+              );
+            }
+            return prepare(target, name);
+          });
+        }
+      );
+    },
+    [changeThread, posts, run]
+  );
+
+  const moderatePost = useCallback(
     (
       postId: string,
       fallbackError: string,
-      change: (target: Post, name: string) => PostChange
+      decide: (target: Post) => Partial<Record<PostField, NewDecision>>
     ) =>
-      run(`post:${postId}`, fallbackError, async (name) => {
-        const known = posts.find((post) => post.id === postId);
-        if (!known) {
-          throw new CommandError('Post not found.');
-        }
-        return changeThread(name, known.subTopicId, (thread) => {
-          const target = thread.posts.find((post) => post.id === postId);
-          if (!target) {
-            throw new CommandError(
-              thread.isIncomplete
-                ? 'This post is still being downloaded to this node. Try again in a moment.'
-                : 'This post is no longer available.'
-            );
-          }
-          return change(target, name);
-        });
-      }),
-    [changeThread, posts, run]
+      changePost('moderation', postId, fallbackError, (target, name) =>
+        prepareModeration(name, target.subTopicId, {
+          posts: { [postId]: decide(target) },
+        })
+      ),
+    [changePost]
+  );
+
+  /** Changes the person's own likes and tips in the thread of the post. */
+  const changeActivity = useCallback(
+    async (
+      name: string,
+      subTopicId: string,
+      change: (current: ThreadActivityPayload) => ThreadActivityPayload
+    ) => {
+      const own =
+        parseActivity(
+          await readOwnDocument(name, toActivityIdentifier(subTopicId))
+        ) ?? emptyActivity();
+      return forumQdnService.buildActivityPublication(
+        subTopicId,
+        change(own),
+        name
+      );
+    },
+    []
   );
 
   const createTopic = useCallback(
@@ -515,12 +630,16 @@ export const useForumCommands = ({
             return pinned.length < 2
               ? {}
               : {
-                  subTopics: pinned.map((item) => ({
-                    ...item,
-                    pinnedAt: new Date(
-                      firstMs + orderedIds.indexOf(item.id) * 1000
-                    ).toISOString(),
-                  })),
+                  moderation: Object.fromEntries(
+                    orderedIds.map((id, index) => [
+                      id,
+                      {
+                        thread: {
+                          pinned: { value: true, at: firstMs + index * 1000 },
+                        },
+                      },
+                    ])
+                  ),
                 };
           });
         }
@@ -670,7 +789,7 @@ export const useForumCommands = ({
       moderationReason?: string | null;
     }) =>
       run(
-        `subtopic:${input.subTopicId}`,
+        `moderation:${input.subTopicId}`,
         'Failed to update sub-topic.',
         async (name) => {
           if (!isModeratorRole(currentUser.role)) {
@@ -694,61 +813,48 @@ export const useForumCommands = ({
               throw new CommandError('Target main topic not found.');
             }
 
-            const isStatusChanged = input.status !== target.status;
-            const now = new Date().toISOString();
             const next: SubTopic = {
               ...target,
               topicId,
               title: input.title.trim(),
               description: input.description.trim(),
-              visibility: input.visibility,
-              isPinned: input.isPinned,
-              pinnedAt: input.isPinned ? (target.pinnedAt ?? now) : null,
-              isSolved: input.isSolved,
-              solvedAt: input.isSolved ? (target.solvedAt ?? now) : null,
-              solvedByUserId: input.isSolved
-                ? (target.solvedByUserId ?? name)
-                : null,
               isPoll: input.isPoll ?? target.isPoll,
               access: input.access,
               allowedAddresses,
             };
+            const isTextChanged =
+              JSON.stringify(next) !== JSON.stringify(target);
+            const wanted: Record<ThreadField, [was: boolean, is: boolean]> = {
+              locked: [target.status === 'locked', input.status === 'locked'],
+              hidden: [
+                target.visibility === 'hidden',
+                input.visibility === 'hidden',
+              ],
+              pinned: [target.isPinned, input.isPinned],
+              solved: [target.isSolved, input.isSolved],
+            };
+            const thread: ModerationChange['thread'] = {};
+            (Object.keys(wanted) as ThreadField[]).forEach((field) => {
+              const [was, is] = wanted[field];
+              if (was !== is) {
+                thread[field] = { value: is, reason: input.moderationReason };
+              }
+            });
             if (
               currentUser.role === 'Moderator' &&
-              JSON.stringify(next) !== JSON.stringify(target)
+              (isTextChanged || thread.hidden || thread.pinned)
             ) {
               throw new CommandError(
-                'Moderators can only lock or unlock sub-topics. Ask an admin for other changes.'
+                'Moderators can only lock and solve sub-topics. Ask an admin for other changes.'
               );
             }
 
-            const actions = [
-              isStatusChanged &&
-                (input.status === 'locked' ? 'lock' : 'unlock'),
-              input.visibility !== target.visibility &&
-                (input.visibility === 'hidden' ? 'hide' : 'show'),
-              input.isPinned !== target.isPinned &&
-                (input.isPinned ? 'pin' : 'unpin'),
-              input.isSolved !== target.isSolved &&
-                (input.isSolved ? 'mark-solved' : 'clear-solved'),
-            ].filter(Boolean);
-
             return {
-              subTopics: [
-                {
-                  ...next,
-                  status: input.status,
-                  ...(actions.length > 0
-                    ? {
-                        lastModerationAction: actions.join(','),
-                        lastModerationReason:
-                          input.moderationReason?.trim() || null,
-                        lastModeratedByUserId: name,
-                        lastModeratedAt: now,
-                      }
-                    : {}),
-                },
-              ],
+              subTopics: isTextChanged ? [next] : [],
+              moderation:
+                Object.keys(thread).length > 0
+                  ? { [target.id]: { thread } }
+                  : {},
             };
           });
         }
@@ -759,7 +865,7 @@ export const useForumCommands = ({
   const toggleSubTopicSolved = useCallback(
     (input: { subTopicId: string; reason?: string | null }) =>
       run(
-        `subtopic:${input.subTopicId}`,
+        `moderation:${input.subTopicId}`,
         'Failed to update solved state.',
         async (name) => {
           if (!isModeratorRole(currentUser.role)) {
@@ -774,22 +880,14 @@ export const useForumCommands = ({
             if (!target) {
               throw new CommandError('Sub-topic not found.');
             }
-            const now = new Date().toISOString();
             return {
-              subTopics: [
-                {
-                  ...target,
-                  isSolved: !target.isSolved,
-                  solvedAt: target.isSolved ? null : now,
-                  solvedByUserId: target.isSolved ? null : name,
-                  lastModerationAction: target.isSolved
-                    ? 'clear-solved'
-                    : 'mark-solved',
-                  lastModerationReason: input.reason?.trim() || null,
-                  lastModeratedByUserId: name,
-                  lastModeratedAt: now,
+              moderation: {
+                [target.id]: {
+                  thread: {
+                    solved: { value: !target.isSolved, reason: input.reason },
+                  },
                 },
-              ],
+              },
             };
           });
         }
@@ -797,75 +895,49 @@ export const useForumCommands = ({
     [changeStructure, currentUser.role, run]
   );
 
-  /** Only lists published by the SysOp are read, so only the SysOp may change them. */
-  const changeRoles = useCallback(
-    (
-      address: string,
-      change: (registry: ForumRoleRegistry) => ForumRoleRegistry
-    ) =>
-      run('roles', 'Failed to update forum role registry.', async (name) => {
-        if (currentUser.role !== 'SysOp') {
-          throw new CommandError('Only the SysOp can manage forum roles.');
+  const changeRole = useCallback(
+    (address: string, role: UserRole) =>
+      run('roles', 'Failed to change the role.', async (name) => {
+        if (!WALLET_ADDRESS_PATTERN.test(address)) {
+          throw new CommandError('Enter a valid Qortal wallet address.');
         }
-        if (!address) {
-          throw new CommandError('Wallet address is required.');
-        }
-        if (address === authority.registry.primarySysOpAddress) {
-          throw new CommandError('The primary SysOp role cannot be changed.');
-        }
-
         const latest = await reloadAuthority();
         if (!latest.isCurrent) {
           throw new CommandError(
-            'The current role list could not be read, so it was not changed. Try again in a moment.'
+            'The current roles could not be read, so nothing was changed. Try again in a moment.'
           );
         }
-        const without = (list: string[]) =>
-          list.filter((entry) => entry !== address);
-        await forumRolesService.publishRoleRegistry(
-          change({
-            ...latest.registry,
-            sysOps: without(latest.registry.sysOps),
-            admins: without(latest.registry.admins),
-            moderators: without(latest.registry.moderators),
-          }),
-          name
+        const actor = resolveRoleForAddress(
+          authenticatedAddress,
+          latest.registry
         );
+        const current = resolveRoleForAddress(address, latest.registry);
+        if (!canChangeRole(actor, current, role)) {
+          throw new CommandError(
+            'You can only give and take away roles that are below your own.'
+          );
+        }
+        if (current === role) {
+          throw new CommandError('This wallet already has this role.');
+        }
+
+        await forumRolesService.publishRole(address, role, name);
         const updated = await reloadAuthority();
         await reloadStructure(updated.rolesByName).catch(() => undefined);
         return { ok: true };
       }),
-    [
-      authority.registry.primarySysOpAddress,
-      currentUser.role,
-      reloadAuthority,
-      reloadStructure,
-      run,
-    ]
+    [authenticatedAddress, reloadAuthority, reloadStructure, run]
   );
 
   const upsertRoleAssignment = useCallback(
-    (input: {
-      address: string;
-      role: 'SuperAdmin' | 'Admin' | 'Moderator';
-    }) => {
-      const address = input.address.trim();
-      const list = {
-        SuperAdmin: 'sysOps',
-        Admin: 'admins',
-        Moderator: 'moderators',
-      } as const;
-      return changeRoles(address, (registry) => ({
-        ...registry,
-        [list[input.role]]: [...registry[list[input.role]], address],
-      }));
-    },
-    [changeRoles]
+    (input: { address: string; role: 'SuperAdmin' | 'Admin' | 'Moderator' }) =>
+      changeRole(input.address.trim(), input.role),
+    [changeRole]
   );
 
   const removeRoleAssignment = useCallback(
-    (address: string) => changeRoles(address.trim(), (registry) => registry),
-    [changeRoles]
+    (address: string) => changeRole(address.trim(), 'Member'),
+    [changeRole]
   );
 
   const findOpenSubTopic = useCallback(
@@ -942,8 +1014,8 @@ export const useForumCommands = ({
             closedAt: null,
             closedByUserId: null,
           };
-          return {
-            post: {
+          return forumQdnService.buildPostPublication(
+            {
               id: generateForumEntityId('post', name),
               subTopicId: subTopic.id,
               authorUserId: name,
@@ -960,7 +1032,8 @@ export const useForumCommands = ({
               tips: 0,
               likedByAddresses: [],
             },
-          };
+            name
+          );
         });
       }),
     [changeThread, findOpenSubTopic, reloadStructure, rolesByName, run]
@@ -972,92 +1045,104 @@ export const useForumCommands = ({
       content: string;
       attachments?: PostAttachment[];
     }) =>
-      changePost(input.postId, 'Failed to update post.', (target, name) => {
-        const content = input.content.trim();
-        const attachments = input.attachments ?? [];
-        if (!content && attachments.length === 0) {
-          throw new CommandError('Post content or attachment is required.');
+      changePost(
+        'post',
+        input.postId,
+        'Failed to update post.',
+        (target, name) => {
+          const content = input.content.trim();
+          const attachments = input.attachments ?? [];
+          if (!content && attachments.length === 0) {
+            throw new CommandError('Post content or attachment is required.');
+          }
+          if (!isSameText(target.authorUserId, name)) {
+            throw new CommandError('Only owner can edit this post.');
+          }
+
+          // Others' likes, votes and tips are in their own documents. What the
+          // author did in an earlier version is only here and has to be kept.
+          const likedByAddresses = target.likedByAddresses.filter(
+            (key) => key === likeKeyOf(authenticatedAddress, name)
+          );
+          const updatedAt = new Date().toISOString();
+          return forumQdnService.buildPostPublication(
+            {
+              ...target,
+              content,
+              attachments,
+              updatedAt,
+              editedAt: updatedAt,
+              likes: likedByAddresses.length,
+              likedByAddresses,
+              tips: 0,
+              poll: target.poll && {
+                ...target.poll,
+                votes: target.poll.votes.filter(
+                  (vote) => vote.voterId === (authenticatedAddress ?? name)
+                ),
+              },
+            },
+            name
+          );
         }
-        if (!isSameText(target.authorUserId, name)) {
-          throw new CommandError('Only owner can edit this post.');
-        }
-        const updatedAt = new Date().toISOString();
-        return {
-          post: {
-            ...target,
-            content,
-            attachments,
-            updatedAt,
-            editedAt: updatedAt,
-          },
-        };
-      }),
-    [changePost]
+      ),
+    [authenticatedAddress, changePost]
   );
 
   const togglePostPin = useCallback(
     (postId: string) =>
-      changePost(postId, 'Failed to update pin.', (target, name) => {
+      moderatePost(postId, 'Failed to update pin.', (target) => {
         if (!isModeratorRole(currentUser.role)) {
           throw new CommandError('Only moderators can pin posts.');
         }
-        const updatedAt = new Date().toISOString();
-        const isPinned = !target.isPinned;
-        return {
-          post: {
-            ...target,
-            updatedAt,
-            isPinned,
-            pinnedAt: isPinned ? updatedAt : null,
-            pinnedByUserId: isPinned ? name : null,
-          },
-        };
+        return { pinned: { value: !target.isPinned } };
       }),
-    [changePost, currentUser.role]
+    [currentUser.role, moderatePost]
   );
 
   const voteOnPoll = useCallback(
-    async (input: { postId: string; optionIds: string[] }) =>
-      changePost(input.postId, 'Failed to submit vote.', (target, name) => {
-        const { poll } = target;
-        if (!poll) {
-          throw new CommandError('Poll not found.');
+    (input: { postId: string; optionIds: string[] }) =>
+      changePost(
+        'post',
+        input.postId,
+        'Failed to submit vote.',
+        (target, name) => {
+          const { poll } = target;
+          if (!poll) {
+            throw new CommandError('Poll not found.');
+          }
+          if (isPollClosed(poll)) {
+            throw new CommandError('This poll is closed.');
+          }
+          if (
+            poll.votes.some(
+              (vote) => vote.voterId === (authenticatedAddress ?? name)
+            )
+          ) {
+            throw new CommandError('You have already voted in this poll.');
+          }
+          const optionIds = [...new Set(input.optionIds)].filter((id) =>
+            poll.options.some((option) => option.id === id)
+          );
+          if (optionIds.length === 0) {
+            throw new CommandError('Choose at least one poll option.');
+          }
+          if (poll.mode === 'single' && optionIds.length > 1) {
+            throw new CommandError('This poll allows one answer only.');
+          }
+          return forumQdnService.buildVotePublication(
+            target.id,
+            optionIds,
+            name
+          );
         }
-        if (isPollClosed(poll)) {
-          throw new CommandError('This poll is closed.');
-        }
-        const optionIds = [...new Set(input.optionIds)].filter((id) =>
-          poll.options.some((option) => option.id === id)
-        );
-        if (optionIds.length === 0) {
-          throw new CommandError('Choose at least one poll option.');
-        }
-        if (poll.mode === 'single' && optionIds.length > 1) {
-          throw new CommandError('This poll allows one answer only.');
-        }
-
-        const voterId = authenticatedAddress ?? name;
-        const votedAt = new Date().toISOString();
-        return {
-          post: {
-            ...target,
-            updatedAt: votedAt,
-            poll: {
-              ...poll,
-              votes: [
-                ...poll.votes.filter((vote) => vote.voterId !== voterId),
-                { voterId, optionIds, votedAt },
-              ],
-            },
-          },
-        };
-      }),
+      ),
     [authenticatedAddress, changePost]
   );
 
   const closePoll = useCallback(
     (input: { postId: string }) =>
-      changePost(input.postId, 'Failed to close poll.', (target, name) => {
+      moderatePost(input.postId, 'Failed to close poll.', (target) => {
         if (!isModeratorRole(currentUser.role)) {
           throw new CommandError(
             'Only moderators, admins, Super Admins and SysOp can close polls.'
@@ -1069,76 +1154,88 @@ export const useForumCommands = ({
         if (target.poll.closedAt) {
           throw new CommandError('This poll is already closed.');
         }
-        const closedAt = new Date().toISOString();
-        return {
-          post: {
-            ...target,
-            updatedAt: closedAt,
-            poll: { ...target.poll, closedAt, closedByUserId: name },
-          },
-        };
+        return { pollClosed: { value: true } };
       }),
-    [changePost, currentUser.role]
+    [currentUser.role, moderatePost]
   );
 
   const deletePost = useCallback(
-    (input: { postId: string; reason?: string | null }) =>
-      changePost(input.postId, 'Failed to delete post.', (target, name) => {
-        if (
-          !isSameText(target.authorUserId, name) &&
-          !isAdminRole(currentUser.role)
-        ) {
-          throw new CommandError(
-            'Only owner, admin, Super Admin or SysOp can delete this post.'
-          );
-        }
-        // The marker replaces the post, so it must not repeat the content.
-        return {
-          status: 'deleted',
-          post: {
-            ...target,
-            content: '',
-            attachments: [],
-            poll: null,
-            updatedAt: new Date().toISOString(),
-          },
-        };
-      }),
-    [changePost, currentUser.role]
+    (input: { postId: string; reason?: string | null }) => {
+      const author = posts.find(
+        (post) => post.id === input.postId
+      )?.authorUserId;
+      if (author && publishingName && !isSameText(author, publishingName)) {
+        return moderatePost(input.postId, 'Failed to delete post.', () => {
+          if (!isAdminRole(currentUser.role)) {
+            throw new CommandError(
+              'Only owner, admin, Super Admin or SysOp can delete this post.'
+            );
+          }
+          return { removed: { value: true, reason: input.reason } };
+        });
+      }
+      return changePost(
+        'post',
+        input.postId,
+        'Failed to delete post.',
+        (target, name) =>
+          // The marker replaces the post, so it must not repeat the content.
+          forumQdnService.buildPostPublication(
+            {
+              ...target,
+              content: '',
+              attachments: [],
+              poll: null,
+              likes: 0,
+              likedByAddresses: [],
+              tips: 0,
+              updatedAt: new Date().toISOString(),
+            },
+            name,
+            'deleted'
+          )
+      );
+    },
+    [changePost, currentUser.role, moderatePost, posts, publishingName]
   );
 
   const likePost = useCallback(
     (postId: string) =>
-      changePost(postId, 'Failed to publish like.', (target, name) => {
-        const actorId = authenticatedAddress
-          ? `addr:${authenticatedAddress.toLowerCase()}`
-          : `user:${name.toLowerCase()}`;
-        if (target.likedByAddresses.includes(actorId)) {
-          throw new CommandError('You have already liked this post.');
+      changePost(
+        'activity',
+        postId,
+        'Failed to publish like.',
+        (target, name) => {
+          if (
+            target.likedByAddresses.includes(
+              likeKeyOf(authenticatedAddress, name)
+            )
+          ) {
+            throw new CommandError('You have already liked this post.');
+          }
+          return changeActivity(name, target.subTopicId, (own) => ({
+            ...own,
+            likes: [...own.likes, postId],
+          }));
         }
-        return {
-          post: {
-            ...target,
-            updatedAt: new Date().toISOString(),
-            likes: target.likes + 1,
-            likedByAddresses: [...target.likedByAddresses, actorId],
-          },
-        };
-      }),
-    [authenticatedAddress, changePost]
+      ),
+    [authenticatedAddress, changeActivity, changePost]
   );
 
-  /** Publishes the tip counter. The payment itself has already been made. */
+  /** Publishes the reference to a payment that has already been made. */
   const tipPost = useCallback(
-    (postId: string) =>
-      changePost(postId, 'Failed to update the tip counter.', (target) => ({
-        post: {
-          ...target,
-          updatedAt: new Date().toISOString(),
-          tips: target.tips + 1,
-        },
-      })),
-    [changePost]
+    (postId: string, signature: string) =>
+      changePost(
+        'activity',
+        postId,
+        'Failed to add the tip to the post.',
+        (target, name) =>
+          changeActivity(name, target.subTopicId, (own) => ({
+            ...own,
+            tips: [...own.tips, { postId, signature }],
+          }))
+      ),
+    [changeActivity, changePost]
   );
 
   const uploadPostImage = useCallback(
