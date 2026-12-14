@@ -404,7 +404,11 @@ export const useForumCommands = ({
         return changeThread(name, known.subTopicId, (thread) => {
           const target = thread.posts.find((post) => post.id === postId);
           if (!target) {
-            throw new CommandError('This post is no longer available.');
+            throw new CommandError(
+              thread.isIncomplete
+                ? 'This post is still being downloaded to this node. Try again in a moment.'
+                : 'This post is no longer available.'
+            );
           }
           return change(target, name);
         });

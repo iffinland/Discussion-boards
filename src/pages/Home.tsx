@@ -138,6 +138,8 @@ const formatActiveTopicTime = (value: string, nowMs: number) => {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 };
 
+const PENDING_NOTICE_MS = 60_000;
+
 const Home = ({ searchQuery }: HomeProps) => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -167,6 +169,17 @@ const Home = ({ searchQuery }: HomeProps) => {
     retryLoadData,
     loadThreadPosts,
   } = useForumActions();
+  // Some documents never arrive, so the notice does not stay up for good.
+  const [isPendingNoticeOver, setIsPendingNoticeOver] = useState(false);
+  useEffect(() => {
+    const timeoutId = window.setTimeout(
+      () => setIsPendingNoticeOver(true),
+      PENDING_NOTICE_MS
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, []);
+  const isPendingNoticeShown =
+    pendingStructureCount > 0 && !isPendingNoticeOver;
   const [openCreatePanel, setOpenCreatePanel] = useState(false);
   const [topicTitle, setTopicTitle] = useState('');
   const [topicDescription, setTopicDescription] = useState('');
@@ -1046,10 +1059,10 @@ const Home = ({ searchQuery }: HomeProps) => {
 
   return (
     <div className="space-y-6">
-      {pendingStructureCount > 0 || !areRolesCurrent ? (
+      {isPendingNoticeShown || !areRolesCurrent ? (
         <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-          {pendingStructureCount > 0
-            ? `${pendingStructureCount} topics or sub-topics are still being downloaded to this node and will appear when ready. `
+          {isPendingNoticeShown
+            ? `Still being downloaded to this node: ${pendingStructureCount} topics or sub-topics. They will appear when ready. `
             : ''}
           {areRolesCurrent
             ? ''

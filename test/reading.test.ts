@@ -121,6 +121,32 @@ describe('starting the forum', () => {
   });
 });
 
+describe('slow documents', () => {
+  test('one stuck document does not hold up the others', async () => {
+    publishPost(node, 'bob', makePost('bob', subTopic.id, 'quick'));
+    const stuck = makePost('carol', subTopic.id, 'stuck');
+    publishPost(node, 'carol', stuck);
+    let release = () => {};
+    const isReleased = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    node.intercept = ({ action, name }) =>
+      action === 'FETCH_QDN_RESOURCE' && name === 'carol'
+        ? isReleased.then(() => undefined)
+        : undefined;
+    const forum = await openThread(subTopic.id);
+    expect(forum.contents()).toEqual(['quick']);
+    expect(forum.data.threadStates[subTopic.id].pendingCount).toBe(1);
+
+    release();
+    await act(async () => {
+      await wait(50);
+      await forum.actions.loadThreadPosts(subTopic.id);
+    });
+    expect(forum.contents()).toEqual(['quick', 'stuck']);
+  });
+});
+
 describe('who is trusted', () => {
   test('a topic index published by a member is ignored', async () => {
     const updatedAt = Date.now() + 1e12;

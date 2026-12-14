@@ -29,6 +29,13 @@ type LocalPublication = {
 const SEARCH_PAGE_SIZE = 500;
 const SEARCH_MAX_PAGES = 40;
 const FETCH_TIMEOUT_MS = 30_000;
+/**
+ * A node can hold a request for missing data for a long time. After this wait
+ * the rest is shown, and the document is added once it has arrived.
+ */
+const READ_WAIT_MS = 4000;
+// The bridge runs 30 requests at a time; some must stay free for other work.
+const MAX_RUNNING_READS = 20;
 const UNAVAILABLE_TTL_MS = 10 * 60 * 1000;
 const LOCAL_PUBLICATION_TTL_MS = 24 * 60 * 60 * 1000;
 const LOCAL_PUBLICATION_LIMIT = 200;
@@ -51,6 +58,8 @@ const PERMANENT_STATUSES = new Set([
 const contentCache = new Map<string, unknown>();
 const unavailableUntil = new Map<string, number>();
 const inflight = new Map<string, Promise<ForumRecordResult>>();
+const waitingReads: Array<() => void> = [];
+let runningReads = 0;
 let localPublications: LocalPublication[] | null = null;
 
 const toKey = (resource: ForumResource) =>
@@ -296,6 +305,34 @@ const loadRecord = async (
   }
 };
 
+const runInTurn = async <T>(task: () => Promise<T>): Promise<T> => {
+  if (runningReads >= MAX_RUNNING_READS) {
+    await new Promise<void>((resolve) => {
+      waitingReads.push(resolve);
+    });
+  }
+
+  runningReads += 1;
+  try {
+    return await task();
+  } finally {
+    runningReads -= 1;
+    waitingReads.shift()?.();
+  }
+};
+
+const waitBriefly = (
+  request: Promise<ForumRecordResult>
+): Promise<ForumRecordResult> => {
+  let timeoutId: ReturnType<typeof setTimeout>;
+  const limit = new Promise<ForumRecordResult>((resolve) => {
+    timeoutId = setTimeout(resolve, READ_WAIT_MS, { state: 'pending' });
+  });
+  return Promise.race([request, limit]).finally(() => {
+    clearTimeout(timeoutId);
+  });
+};
+
 export const readForumRecord = async (
   resource: ForumResource
 ): Promise<ForumRecordResult> => {
@@ -313,14 +350,14 @@ export const readForumRecord = async (
 
   const running = inflight.get(key);
   if (running) {
-    return running;
+    return waitBriefly(running);
   }
 
-  const request = loadRecord(resource, key).finally(() => {
+  const request = runInTurn(() => loadRecord(resource, key)).finally(() => {
     inflight.delete(key);
   });
   inflight.set(key, request);
-  return request;
+  return waitBriefly(request);
 };
 
 /** Removes copies written by versions before 1.2.0, which were not verified. */
